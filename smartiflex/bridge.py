@@ -26,9 +26,9 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.11"
+VERSION = "0.9.12"
 CLOUD_URL = "https://flex.smarti.dev"
-runtime = {"connection": "UNKNOWN", "last_sync": None, "error": None, "cloud_control_enabled": False, "active_dispatch_ids": [], "control_lease_at": None}
+runtime = {"connection": "UNKNOWN", "last_sync": None, "error": None, "cloud_control_enabled": False, "active_dispatch_ids": [], "control_lease_at": None, "execution_notifications": [], "execution_notifications_checked_at": None, "execution_notifications_available": True}
 state_lock = asyncio.Lock()
 control_lock = asyncio.Lock()
 blocked_local_ids = set()
@@ -36,6 +36,39 @@ blocked_local_ids = set()
 
 def utcnow():
     return datetime.now(timezone.utc)
+
+
+def execution_notifications(payload):
+    """Bound display-only notices; never pass commands or credentials into the UI."""
+    incoming = payload.get("execution_notifications", [])
+    if not isinstance(incoming, list):
+        return []
+    result, seen = [], set()
+    for item in incoming:
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k] for k in ("id", "title", "message")):
+            continue
+        if item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        notice = {key: str(item.get(key) or "")[:limit] for key, limit in (
+            ("id", 200), ("state", 80), ("severity", 40), ("title", 240), ("message", 2000),
+            ("period_from", 80), ("period_to", 80), ("contract_name", 240))}
+        notice["incident"] = item.get("incident") is True
+        devices = item.get("devices") if isinstance(item.get("devices"), list) else []
+        notice["devices"] = [{"id": str(d.get("id") or "")[:200], "device_name": str(d.get("device_name") or "")[:240]}
+                             for d in devices[:100] if isinstance(d, dict)]
+        result.append(notice)
+        if len(result) == 20:
+            break
+    return result
+
+
+def update_execution_notifications(payload):
+    available = payload.get("execution_notifications_available") is not False
+    runtime["execution_notifications_available"] = available
+    if available:
+        runtime["execution_notifications"] = execution_notifications(payload)
+        runtime["execution_notifications_checked_at"] = utcnow().isoformat()
 
 
 def parse_time(value):
@@ -652,6 +685,7 @@ async def _synchronize():
                     save_control(journal)
                 permissions = {d["id"]: d for d in payload["devices"]}
                 runtime["connection_status"] = payload.get("connection_status")
+                update_execution_notifications(payload)
                 for b in state["bindings"]:
                     permission = permissions.get(b.get("device_id"))
                     if permission:
@@ -884,7 +918,7 @@ async def status():
         state = load_state()
         journal = load_control()
         controls = [{"market_active": bool(command_id in runtime.get("market_dispatch_ids", []) and command_id in runtime.get("active_dispatch_ids", []) and cloud_control_current() and c["state"] == "ACTIVE" and not c.get("local_error") and parse_time(c["expires_at"]) > utcnow()), "device_id": c.get("device_id"), "local_id": c.get("local_id"), "status": c["state"], "expires_at": c.get("expires_at"), "error": c.get("local_error"), "restore_attempts": c.get("restore_attempts", 0), "restore_next_attempt_at": c.get("restore_next_attempt_at")} for command_id, c in journal["commands"].items() if c["state"] not in ("RESTORED", "REJECTED")]
-        return {**runtime, "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}
+        return {**runtime, "execution_notifications": runtime.get("execution_notifications", []) if state.get("token") else [], "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}
 
 
 class PairRequest(BaseModel):
@@ -923,13 +957,14 @@ async def pair(body: PairRequest):
             # Also protect retained bindings when an older server ignores the guard.
             raise HTTPException(409, "Koden tilhører et annet anlegg. Bruk det opprinnelige anlegget for å beholde enhetsoppsettet.")
         state.update(cloud_url=base, token=paired["token"], installation_id=paired["installation_id"])
+        runtime.update(execution_notifications=[], execution_notifications_checked_at=None, execution_notifications_available=True)
         save_state(state)
         return {"paired": True}
 
 
 @app.post("/disconnect")
 async def disconnect():
-    runtime.update(cloud_control_enabled=False, active_dispatch_ids=[], control_lease_at=None)
+    runtime.update(cloud_control_enabled=False, active_dispatch_ids=[], control_lease_at=None, execution_notifications=[], execution_notifications_checked_at=None, execution_notifications_available=True)
     await restore_pending(force=True)
     async with state_lock:
         state = load_state()

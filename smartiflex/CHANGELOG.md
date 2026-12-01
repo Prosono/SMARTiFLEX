@@ -1,3 +1,9 @@
+## 0.9.12
+
+- Viser varsler i appen når en markedsaktivering er blokkert, uteblitt eller delvis utført, og status mens aktiveringen pågår.
+- Varslene gjelder enhetene i denne installasjonen. Tidligere status merkes «Sist kjent» ved frakobling eller utløpt aktiveringsperiode.
+- Ingen endring i styringstillatelser, måledeling eller fysisk enhetsstyring.
+
 ## 0.9.11
 
 - Oppdateringsmåten for effektsensoren oppdages automatisk. Brukeren trenger ikke velge mellom regelmessig rapportering og verdiendringer.
