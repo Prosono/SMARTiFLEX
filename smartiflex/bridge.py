@@ -26,7 +26,7 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.12"
+VERSION = "0.9.13"
 CLOUD_URL = "https://flex.smarti.dev"
 runtime = {"connection": "UNKNOWN", "last_sync": None, "error": None, "cloud_control_enabled": False, "active_dispatch_ids": [], "control_lease_at": None, "execution_notifications": [], "execution_notifications_checked_at": None, "execution_notifications_available": True}
 state_lock = asyncio.Lock()
@@ -400,22 +400,68 @@ async def confirmed_state(entity_id, predicate, *, expires_at=None):
     raise ValueError("HA state was not confirmed within the verification window")
 
 
+class RestoreManualChange(ValueError):
+    """A newer explicit HA action must not be overwritten by restoration."""
+
+
+def manual_restore_change(item, entity):
+    if not entity.get("context", {}).get("user_id"):
+        return False
+    signature = state_signature(entity)
+    if signature in (item.get("off_signature"), item.get("restore_signature")):
+        return False
+    context_id = entity.get("context", {}).get("id")
+    # Service actions can carry Supervisor's non-null user_id. Only the exact
+    # response-owned context is exempt, never every action by that same user.
+    return not (context_id and context_id in item.get("restore_context_ids", []))
+
+
+def record_restore_response(item, changed, journal):
+    if not isinstance(changed, dict) or changed.get("entity_id") != item["entity_id"]:
+        return  # An absent/ambiguous response supplies no ownership evidence.
+    item["restore_signature"] = state_signature(changed)
+    context_id = changed.get("context", {}).get("id")
+    if isinstance(context_id, str) and context_id:
+        owned = [v for v in item.get("restore_context_ids", []) if isinstance(v, str) and v != context_id]
+        item["restore_context_ids"] = (owned + [context_id])[-16:]
+    if changed.get("state") == "off":
+        item["off_signature"] = state_signature(changed)
+    save_control(journal)
+
+
 async def restore_state(item, entity, journal, command_id):
     if not item["entity_id"].startswith("climate."):
-        await ha_switch(item["entity_id"], "turn_off" if item.get("prior_state", {}).get("state") == "off" else "turn_on")
-        return
+        changed = await ha_switch(item["entity_id"], "turn_off" if item.get("prior_state", {}).get("state") == "off" else "turn_on")
+        record_restore_response(item, changed, journal)
+        return True
     prior = item["prior_state"]
+    wrote = False
     grouped = {}
     for key, value in prior["attributes"].items():
         if entity.get("attributes", {}).get(key) != value:
             service, field = CLIMATE_SETTINGS[key]
             grouped.setdefault(service, {})[field] = value
     for service, data in grouped.items():
+        current = await ha_entity(item["entity_id"])
+        if current.get("state") in (None, "unknown", "unavailable"):
+            raise ValueError("HA state is unavailable during restoration")
+        if manual_restore_change(item, current):
+            raise RestoreManualChange()
+        if all(current.get("attributes", {}).get(k) == v for k, v in data.items()):
+            continue
         changed = await ha_climate(item["entity_id"], service, data)
-        if changed and changed.get("state") == "off":
-            item["off_signature"] = state_signature(changed)
-            save_control(journal)
-    await ha_climate(item["entity_id"], "set_hvac_mode", {"hvac_mode": prior["state"]})
+        wrote = True
+        record_restore_response(item, changed, journal)
+    current = await ha_entity(item["entity_id"])
+    if current.get("state") in (None, "unknown", "unavailable"):
+        raise ValueError("HA state is unavailable during restoration")
+    if manual_restore_change(item, current):
+        raise RestoreManualChange()
+    if matches_prior(current, prior):
+        return wrote  # Avoid reapplying an already-restored mode and resetting settings.
+    changed = await ha_climate(item["entity_id"], "set_hvac_mode", {"hvac_mode": prior["state"]})
+    record_restore_response(item, changed, journal)
+    return True
 
 
 def state_signature(entity):
@@ -425,19 +471,33 @@ def state_signature(entity):
     return result
 
 
+RESTORE_REASONS = frozenset({"explicit_local_stop", "activation_ended", "local_permission_or_binding_changed",
+                            "server_control_disabled", "server_dispatch_stopped"})
+
+
+def restore_diagnostics(item):
+    attempts = item.get("restore_attempts", 0)
+    evidence = {"restore_attempts": min(1_000_000, max(0, attempts)) if type(attempts) is int else 0}
+    if item.get("restore_reason") in RESTORE_REASONS:
+        evidence["restore_reason"] = item["restore_reason"]
+    return evidence
+
+
 def restore_failed(journal, command_id, message):
     item = journal["commands"][command_id]
     item["state"] = "RESTORE_FAILED"
     item["local_error"] = message
-    queue_control_result(journal, command_id, "RESTORE_FAILED", message, restored=False)
+    queue_control_result(journal, command_id, "RESTORE_FAILED", message, restored=False, **restore_diagnostics(item))
     save_control(journal)
 
 
-def restore_done(journal, command_id):
+def restore_done(journal, command_id, *, source="already_matching"):
     item = journal["commands"][command_id]
     item["state"] = "RESTORED"
     item.pop("local_error", None)
-    queue_control_result(journal, command_id, "RESTORED", restored=True, observed_at=utcnow().isoformat())
+    queue_control_result(journal, command_id, "RESTORED", restored=True, observed_at=utcnow().isoformat(),
+                         restore_source=source if source in ("automatic", "already_matching") else "already_matching",
+                         **restore_diagnostics(item))
     save_control(journal)
 
 
@@ -515,8 +575,7 @@ async def restore_pending(*, force=False, local_id=None, preserve_active=False):
                 if entity.get("state") in (None, "unknown", "unavailable"):
                     restore_failed(journal, command_id, "Enheten er utilgjengelig. Tilbakeføring forsøkes når den svarer igjen.")
                     return
-                signature = item.get("off_signature")
-                if entity.get("context", {}).get("user_id") and (not signature or signature != state_signature(entity)):
+                if manual_restore_change(item, entity):
                     restore_failed(journal, command_id, "Manuell endring oppdaget. Kontroller ønsket tilstand i Home Assistant.")
                     return
                 # Integration context changes alone do not prove human input.
@@ -530,12 +589,14 @@ async def restore_pending(*, force=False, local_id=None, preserve_active=False):
                 item["restore_next_attempt_at"] = (utcnow() + timedelta(seconds=delay)).isoformat()
                 save_control(journal)
                 logger.info("Restoration attempt %s for command %s", attempts, command_id)
-                await restore_state(item, entity, journal, command_id)
+                wrote = await restore_state(item, entity, journal, command_id)
                 after = await confirmed_state(item["entity_id"], lambda value: matches_prior(value, prior))
                 if not matches_prior(after, prior):
                     restore_failed(journal, command_id, "Enheten bekreftet ikke på. Kontroller den i Home Assistant.")
                     return
-                restore_done(journal, command_id)
+                restore_done(journal, command_id, source="automatic" if wrote else "already_matching")
+            except RestoreManualChange:
+                restore_failed(journal, command_id, "Manuell endring oppdaget. Kontroller ønsket tilstand i Home Assistant.")
             except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
                 if holding:
                     # A failed reassertion is not a request to restore the load.

@@ -1,3 +1,10 @@
+## 0.9.13
+
+- Retter en feil der tilleggets egne tilbakeføringskommandoer kunne tolkes som manuelle endringer og stoppe nye forsøk etter en delvis tilbakeføring.
+- Kontrollerer nyere manuelle endringer mellom tilbakeføringskommandoer, slik at brukerens nye innstillinger ikke overskrives.
+- Bevarer avgrenset diagnostikk om tilbakeføring for oppfølging på Flex-serveren. En HA-bekreftelse er fortsatt ikke bevis på fysisk levert effekt.
+- Eksisterende tilkobling og enhetsoppsett beholdes. Oppdater tillegget i Home Assistant for å ta rettelsen i bruk.
+
 ## 0.9.12
 
 - Viser varsler i appen når en markedsaktivering er blokkert, uteblitt eller delvis utført, og status mens aktiveringen pågår.
