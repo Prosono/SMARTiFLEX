@@ -1,3 +1,9 @@
+## 0.9.14
+
+- Velg 1, 2, 3 eller 4 timer som maksimal sammenhengende utkobling per enhet. Nye enheter får 1 time som standard.
+- Grenser under én time justeres til én time, også for frakoblede enheter. Andre grenser rundes ned til hele timer, høyst fire.
+- Oppdateringen beholder samtykke, pauser og avtalt sluttid for pågående styring.
+
 ## 0.9.13
 
 - Retter en feil der tilleggets egne tilbakeføringskommandoer kunne tolkes som manuelle endringer og stoppe nye forsøk etter en delvis tilbakeføring.

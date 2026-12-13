@@ -26,7 +26,9 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.13"
+VERSION = "0.9.14"
+HOUR = 3600
+MAX_DURATION_SECONDS = 4 * HOUR
 CLOUD_URL = "https://flex.smarti.dev"
 runtime = {"connection": "UNKNOWN", "last_sync": None, "error": None, "cloud_control_enabled": False, "active_dispatch_ids": [], "control_lease_at": None, "execution_notifications": [], "execution_notifications_checked_at": None, "execution_notifications_available": True}
 state_lock = asyncio.Lock()
@@ -78,22 +80,42 @@ def parse_time(value):
     return t.astimezone(timezone.utc)
 
 
+def duration_setting(seconds):
+    """Normalize saved choices only. A live command retains its own expiry."""
+    if type(seconds) is not int or seconds <= 0:
+        return seconds
+    return max(HOUR, min(MAX_DURATION_SECONDS, seconds // HOUR * HOUR))
+
+
 def load_state():
     if not STATE_PATH.exists():
         return {"bindings": [], "processed": {}}
     state = json.loads(STATE_PATH.read_text())
-    if state.get("portal_managed") != 2:
-        for binding in state.get("bindings", []):
-            binding.update(local_enabled=not binding.get("pending_remove"), physical_control_enabled=not binding.get("pending_remove") and binding.get("entity_id", "").startswith(("switch.", "climate.")), portal_managed=True)
-        state["portal_managed"] = 2
-        save_state(state)
-    repaired = False
+    legacy = state.get("portal_managed") != 2
+    repaired = legacy
     for binding in state.get("bindings", []):
+        # Older repair paths must not reopen a disconnected or revoked binding.
+        can_restore_permission = bool(state.get("token") and not binding.get("pending_consent")
+            and binding.get("control_consent", True) and not binding.get("pending_remove")
+            and binding.get("entity_id", "").startswith(("switch.", "climate.")))
+        if legacy:
+            binding.update(local_enabled=not binding.get("pending_remove"),
+                           physical_control_enabled=can_restore_permission, portal_managed=True)
         if binding.get("revision") and not binding.get("edit_permission_repaired") and not binding.get("pending_remove"):
-            binding["physical_control_enabled"] = binding.get("entity_id", "").startswith(("switch.", "climate."))
+            binding["physical_control_enabled"] = can_restore_permission
             binding["edit_permission_repaired"] = True
             repaired = True
+        # No configuration replay, new grant or revision. A queued revocation
+        # keeps its request ID and version, including while disconnected.
+        for settings in (binding, binding.get("pending_consent")):
+            if settings and "max_duration_seconds" in settings:
+                seconds = settings["max_duration_seconds"]
+                normalized = duration_setting(seconds)
+                if normalized != seconds:
+                    settings["max_duration_seconds"] = normalized
+                    repaired = True
     if repaired:
+        state["portal_managed"] = 2
         save_state(state)
     return state
 
@@ -296,7 +318,14 @@ def evaluate_command(command, binding, consent, *, physical_enabled=False):
         return {"status": "REJECTED", "error": "Consent changed or is unavailable"}
     try:
         end, start = parse_time(command["expires_at"]), parse_time(command["period_from"])
-        if end <= utcnow() or start > utcnow() or not 0 < (end-start).total_seconds() <= (consent["constraints"]["max_duration_seconds"] if binding.get("portal_managed") else min(binding["max_duration_seconds"], consent["constraints"]["max_duration_seconds"])):
+        # Always honor a stricter live server limit during a staged upgrade.
+        server_limit = consent["constraints"]["max_duration_seconds"]
+        if type(server_limit) is not int:
+            raise ValueError("Invalid server limit")
+        limit = min(server_limit, duration_setting(server_limit))
+        if not binding.get("portal_managed"):
+            limit = min(limit, binding["max_duration_seconds"])
+        if end <= utcnow() or start > utcnow() or not 0 < (end-start).total_seconds() <= limit:
             return {"status": "REJECTED", "error": "Command timing exceeds local constraints"}
     except (KeyError, ValueError, TypeError, AttributeError):
         return {"status": "REJECTED", "error": "Invalid command timing"}
@@ -757,10 +786,10 @@ async def _synchronize():
                             b.pop("needs_sync", None)
                         b["portal_consent"] = permission
                         b["control_status"] = permission.get("control_status")
-                        if not b.get("pending_consent") and not b.get("needs_sync"):
+                        if not b.get("pending_consent") and not b.get("needs_sync") and not b.get("pending_remove"):
                             b["control_consent"] = permission["enabled"]
                             b["physical_control_enabled"] = permission["enabled"] and b.get("entity_id", "").startswith(("switch.", "climate."))
-                            b["max_duration_seconds"] = permission["constraints"]["max_duration_seconds"]
+                            b["max_duration_seconds"] = duration_setting(permission["constraints"]["max_duration_seconds"])
                 save_state(state)
                 return permissions
             consents = await heartbeat()
@@ -1074,7 +1103,7 @@ class BindingRequest(BaseModel):
     power_entity: str = Field(max_length=200)
     name: str = Field(min_length=1, max_length=120)
     estimated_w: int = Field(ge=1, le=1_000_000)
-    max_duration_seconds: int = Field(ge=30, le=3600)
+    max_duration_seconds: int = Field(strict=True, ge=HOUR, le=MAX_DURATION_SECONDS, multiple_of=HOUR)
 
 
 @app.post("/bindings")

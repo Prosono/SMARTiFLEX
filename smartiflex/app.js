@@ -60,6 +60,10 @@ function syncPowerSlider(reset=false){
   $('#power-range-max').textContent=`${(maximum/1000).toLocaleString('nb-NO')} kW`;
   slider.setAttribute('aria-valuetext',valid?text:'1 watt. Dra eller bruk piltastene for å velge effekt.');
 }
+function durationLabel(seconds){
+  const hours=seconds/3600;
+  return [1,2,3,4].includes(hours) ? (hours===1?'1 time':`${hours} timer`) : 'Ikke angitt';
+}
 async function start(binding=null){
   await action(async()=>{
     $('#add').textContent='Henter enheter …';
@@ -72,9 +76,7 @@ async function start(binding=null){
         device=entities.find(e=>e.entity_id===binding.entity_id)||null;
         sensor=entities.find(e=>e.entity_id===binding.power_entity)||null;
         $('#control-consent').checked=!!binding.control_consent;$('#device-name').value=binding.name;$('#power').value=binding.estimated_w;
-        const duration=$('#duration');
-        if(![...duration.options].some(o=>Number(o.value)===binding.max_duration_seconds))duration.add(new Option(`${binding.max_duration_seconds/60} minutter`,String(binding.max_duration_seconds)));
-        duration.value=String(binding.max_duration_seconds);
+        $('#duration').value=String(binding.max_duration_seconds);
         $('#power-help').textContent='Din oppgitte maksimale effekt. Endringer sendes automatisk til SMARTi Flex og NODES.';
       }else{$('#duration').value='3600';$('#power').value='';}
       syncPowerSlider(true);
@@ -116,7 +118,7 @@ function renderBindings(){
     const copy=document.createElement('div');
     const name=document.createElement('strong');name.textContent=b.name;
     const status=document.createElement('small');status.textContent=b.pending_remove?'Fjerning venter på synkronisering':b.portal_measurements_paused?'Måledeling pauset i SMARTi Flex':b.local_enabled?(b.device_id?'Koblet til SMARTi · deler målinger':'Venter på synkronisering med SMARTi'):'Deling pauset lokalt';
-    const duration=document.createElement('small');duration.textContent=`Maksimal utkobling: ${b.max_duration_seconds/60} minutter. Samtykket er felles med SMARTi Flex.`;
+    const duration=document.createElement('small');duration.textContent=`Maksimal utkobling: ${durationLabel(b.max_duration_seconds)}. Samtykket er felles med SMARTi Flex.`;
     const diagnostic=document.createElement('small');diagnostic.textContent=b.measurement_status||'Venter på første måling.';
     const reading=document.createElement('small');reading.textContent=b.last_observed_at?`${b.last_power_w} W · målt ${new Date(b.last_observed_at).toLocaleString('nb-NO')}`:'';
     const raw=document.createElement('small');raw.textContent=b.sensor_state!==undefined?`Sist rapportert av Home Assistant: ${b.sensor_state} ${b.sensor_unit||''} · ${b.sensor_observed_at?new Date(b.sensor_observed_at).toLocaleString('nb-NO'):'ukjent tidspunkt'}`:'';
