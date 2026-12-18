@@ -1,3 +1,10 @@
+## 0.9.15
+
+- Retter en feil som fikk statussiden til å stoppe når det lokale oppsettet var skadet.
+- Lagrer en separat kopi av siste gyldige oppsett og kontrollerer den mot en sjekksum før automatisk gjenoppretting. Måleoppdateringer lagres samlet.
+- Ved uleselig oppsett uten bekreftet kopi stanses ny styring og paring. Appen bevarer originalfilen og fortsetter å forsøke tilbakeføring av pågående styring fra den separate journalen.
+- Hvis oppsettet allerede var skadet før oppdateringen, kan du måtte gjenopprette SMARTi Flex fra en fungerende sikkerhetskopi i Home Assistant fra før feilen. Kontroller enhetene og styringstillatelsene etterpå.
+
 ## 0.9.14
 
 - Velg 1, 2, 3 eller 4 timer som maksimal sammenhengende utkobling per enhet. Nye enheter får 1 time som standard.

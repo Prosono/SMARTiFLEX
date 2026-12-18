@@ -6,7 +6,13 @@ let snapshot = null, entities = [], step = 1, device = null, sensor = null, pend
 const names = {switch:'Bryter', climate:'Termostat', number:'Tallstyring'};
 const words = value => new Set(value.toLocaleLowerCase('nb-NO').replace(/[_.-]/g,' ').split(/\s+/).filter(w => w.length > 2 && !['sensor','switch','climate','number','power','effekt'].includes(w)));
 function score(a,b) { const tokens=words(a.name+' '+a.entity_id); return [...words(b.name+' '+b.entity_id)].filter(w=>tokens.has(w)).length; }
-function message(text, error=false) { const el=$(error?'#error':'#notice'); el.textContent=text; el.hidden=!text; if ($('#device-dialog').open) { const feedback=$('#dialog-feedback'); feedback.textContent=text; feedback.hidden=!text; feedback.className=error?'feedback-error':''; } }
+function message(text, error=false) {
+  if(snapshot?.storage_error&&!error)text='';
+  const el=$(error?'#error':'#notice');
+  if(el.textContent!==text)el.textContent=text;
+  el.hidden=!text;
+  if ($('#device-dialog').open) { const feedback=$('#dialog-feedback'); feedback.textContent=text; feedback.hidden=!text; feedback.className=error?'feedback-error':''; }
+}
 async function request(path,method='GET',body) {
   const r=await fetch('./'+path,{method,cache:'no-store',...(method==='GET'?{signal:AbortSignal.timeout(path.startsWith('sensor-insight')?20000:10000)}:{}),headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await r.json().catch(()=>null);
@@ -14,11 +20,14 @@ async function request(path,method='GET',body) {
   return data;
 }
 function controls(){
-  document.querySelectorAll('button').forEach(b=>b.disabled=pending || b.dataset.unavailable==='true');
-  $('#next').disabled=pending || (step===1?!device:step===2?!sensor:!$('#confirm').checked);
+  const disabled=pending||Boolean(snapshot?.storage_error);
+  document.querySelectorAll('button').forEach(b=>b.disabled=disabled || b.dataset.unavailable==='true');
+  $('#next').disabled=disabled || (step===1?!device:step===2?!sensor:!$('#confirm').checked);
 }
 async function action(fn){
-  if(pending)return; pending=true;message('',true);message('');controls();
+  if(pending||snapshot?.storage_error)return;
+  ++refreshSequence; // Ignore an older poll that finishes during this action.
+  pending=true;message('',true);message('');controls();
   try{await fn();}catch(e){message(e.message,true);}finally{pending=false;controls();}
 }
 function choice(item, group, checked, description, suggested, select) {
@@ -209,11 +218,33 @@ function renderExecutionNotices(){
     list.append(article);
   }
 }
+function showStorageError(){
+  $('#setup').hidden=true;
+  $('#connected').hidden=true;
+  $('#wizard').hidden=true;
+  if($('#device-dialog').open)hideDevice();
+  openedDevice=editing=device=sensor=null;
+  entities=[];step=1;
+  $('#bindings').replaceChildren();
+  $('#device-details').replaceChildren();
+  renderExecutionNotices();
+  message('');
+  const warning=snapshot.error||'Kan ikke lese oppsettet. Gjenopprett SMARTi Flex-appen fra en fungerende sikkerhetskopi i Home Assistant.';
+  const faults=(snapshot.controls||[]).map(c=>c.error).filter(Boolean);
+  message([...new Set([warning,...faults])].join(' '),true);
+  controls();
+}
 async function refresh(){
   const sequence=++refreshSequence;
   const latest=await request('status');
   if(sequence!==refreshSequence)return;
-  snapshot=latest;$('#retained-devices').hidden=snapshot.paired||!snapshot.bindings.length;$('#retained-devices').textContent=`Oppsettet for ${snapshot.bindings.length} enheter er bevart. Koble til samme anlegg i SMARTi-portalen for å gjenoppta tilkoblingen.`;$('#loading').hidden=true;$('#setup').hidden=snapshot.paired;$('#connected').hidden=!snapshot.paired;
+  const wasBlocked=snapshot?.storage_error;
+  snapshot=latest;
+  $('#loading').hidden=true;
+  $('#storage-recovered').hidden=Boolean(snapshot.storage_error)||!snapshot.storage_recovered;
+  if(snapshot.storage_error)return showStorageError();
+  if(wasBlocked)message('',true);
+  $('#retained-devices').hidden=snapshot.paired||!snapshot.bindings.length;$('#retained-devices').textContent=`Oppsettet for ${snapshot.bindings.length} enheter er bevart. Koble til samme anlegg i SMARTi-portalen for å gjenoppta tilkoblingen.`;$('#setup').hidden=snapshot.paired;$('#connected').hidden=!snapshot.paired;
   const online=snapshot.connection==='ONLINE'&&Date.now()-Date.parse(snapshot.last_sync)<45000;
   const limited=snapshot.bindings.some(b=>controlState(b).color!=='green');
   const heading=document.createElement('strong');heading.textContent=online?(limited?'SMARTi Flex – Begrenset tilkobling':'SMARTi Flex – Tilkoblet'):'SMARTi Flex – Frakoblet';const detail=document.createElement('span');detail.textContent=online?(limited?'Én eller flere enheter kan ikke styres.':'Alle systemer fungerer normalt.'):'Ingen forbindelse til SMARTi Flex.';$('#connection').replaceChildren(heading,detail);
@@ -259,7 +290,7 @@ async function updateVisibleStatus(){
     await refresh();
     if($('#error').textContent==='Kunne ikke oppdatere status. Prøver igjen automatisk.')message('',true);
   }
-  catch { executionNoticeFetchFailed=true;renderExecutionNotices();message('Kunne ikke oppdatere status. Prøver igjen automatisk.',true); }
+  catch { executionNoticeFetchFailed=true;renderExecutionNotices();if(!snapshot?.storage_error)message('Kunne ikke oppdatere status. Prøver igjen automatisk.',true); }
   finally { autoRefreshing=false; }
 }
 setInterval(()=>void updateVisibleStatus(),3000);

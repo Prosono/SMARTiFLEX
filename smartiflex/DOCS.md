@@ -1,3 +1,13 @@
+## Hvis SMARTi Flex ikke kan lese oppsettet
+
+Fra versjon 0.9.15 lagrer appen en kontrollert kopi av det siste lesbare oppsettet. Hvis hovedfilen blir uleselig, kan appen gjenopprette en kopi som stemmer med den lagrede sjekksummen. Kontroller enhetene og styringstillatelsene etter gjenoppretting.
+
+Hvis appen stopper ny styring og paring, må du kontrollere enhetene i Home Assistant. Ved en lagringsfeil må du også kontrollere ledig plass. Appen fortsetter å prøve å tilbakeføre pågående styring fra den separate journalen.
+
+Hvis feilen var der før oppdateringen, kan den lokale kopien mangle. Behold installasjonen. Hvis appen ber om en sikkerhetskopi, velg en fungerende Home Assistant-sikkerhetskopi fra før feilen og gjenopprett bare SMARTi Flex. Kontroller at enhetene og tillatelsene fortsatt er riktige, og oppdater appen igjen hvis en eldre versjon ble gjenopprettet.
+
+Ikke del lokale datafiler eller sikkerhetskopier i feilrapporter. De kan inneholde tilgangsnøkler og informasjon om hjemmet ditt.
+
 # Felles styringssamtykke – HA 0.9.0
 
 Kunden velger enhet, effektsensor, tidsgrense og eksplisitt styringssamtykke i HA.

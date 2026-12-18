@@ -9,12 +9,13 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import tempfile
 from urllib.parse import urlsplit
 from uuid import uuid4
 from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("smartiflex.bridge")
@@ -26,7 +27,7 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.14"
+VERSION = "0.9.15"
 HOUR = 3600
 MAX_DURATION_SECONDS = 4 * HOUR
 CLOUD_URL = "https://flex.smarti.dev"
@@ -87,10 +88,136 @@ def duration_setting(seconds):
     return max(HOUR, min(MAX_DURATION_SECONDS, seconds // HOUR * HOUR))
 
 
+class StateUnavailable(ValueError):
+    """No trustworthy configuration. The independent restore journal is still usable."""
+
+
+STORAGE_ERROR = ("SMARTi Flex kan ikke lese det lokale oppsettet. Ny styring og paring er stanset. "
+                 "Kontroller enhetene i Home Assistant. Gjenopprett SMARTi Flex fra en fungerende "
+                 "sikkerhetskopi i Home Assistant fra før feilen. Ikke slett appen.")
+STORAGE_IO_ERROR = ("SMARTi Flex får ikke lest eller lagret oppsettet. Ny styring og paring er stanset. "
+                    "Kontroller enhetene og ledig lagringsplass i Home Assistant. Appen prøver igjen automatisk.")
+
+
+def storage_failure(message):
+    if runtime.get("error") != message:
+        logger.error("%s", message)
+    runtime.update(connection="OFFLINE", error=message, cloud_control_enabled=False,
+                   active_dispatch_ids=[], market_dispatch_ids=[], control_lease_at=None,
+                   execution_notifications=[], execution_notifications_checked_at=None)
+    return StateUnavailable(message)
+
+
+def optional_bytes(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest().encode("ascii")
+
+
+def validate_state(state):
+    if (not isinstance(state, dict) or not isinstance(state.get("bindings"), list)
+            or not isinstance(state.get("processed", {}), dict)
+            or state.get("portal_managed", 2) not in (1, 2)
+            or any(not isinstance(state.get(k, ""), str) for k in ("token", "installation_id", "cloud_url"))):
+        raise ValueError("Invalid configuration")
+    ids = set()
+    for binding in state["bindings"]:
+        if (not isinstance(binding, dict) or not isinstance(binding.get("local_id"), str)
+                or not binding["local_id"] or binding["local_id"] in ids
+                or not isinstance(binding.get("entity_id", ""), str)
+                or not isinstance(binding.get("pending_consent", {}), dict)
+                or ("pending_consent" in binding and type(binding["pending_consent"].get("enabled")) is not bool)
+                or any(type(binding[k]) is not bool for k in ("control_consent", "local_enabled",
+                       "physical_control_enabled", "pending_remove", "needs_sync") if k in binding)):
+            raise ValueError("Invalid binding")
+        ids.add(binding["local_id"])
+    return state
+
+
+def require_unreadable(data):
+    # Either file could contain a newer revocation after an interrupted save
+    # or a downgrade. Never replace a different, syntactically complete JSON.
+    if data is None:
+        return
+    try:
+        json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return
+    raise ValueError("Conflicting configurations")
+
+
+def recover_legacy_whitespace(data):
+    # A tab is legal between tokens, but forbidden inside JSON strings.
+    # Accept only missing separator spaces in the exact old encoder format.
+    # Never invent a missing value or complete a truncated document.
+    candidate = validate_state(json.loads(data.replace(b"\0", b"\t")))
+    if candidate.get("portal_managed") != 2 or json.dumps(candidate, allow_nan=False).encode() != data.replace(b"\0", b" "):
+        raise ValueError("Incomplete legacy configuration")
+    atomic_bytes(STATE_PATH.with_name("state.corrupt.json"), data)
+    save_state(candidate)
+    runtime["storage_recovered"] = True
+    logger.warning("Recovered legacy configuration with damaged JSON whitespace")
+    return candidate
+
+
+def read_snapshot():
+    primary = optional_bytes(STATE_PATH)
+    backup_path = STATE_PATH.with_name("state.backup.json")
+    checksum_path = STATE_PATH.with_name("state.sha256")
+    checksum = optional_bytes(checksum_path)
+    backup = optional_bytes(backup_path)
+    if backup is None and checksum is None:
+        if primary is None:
+            return None
+        # Pre-0.9.15 installations have only state.json. Do not change a
+        # healthy file on upgrade or attempt to infer a missing value.
+        try:
+            state = validate_state(json.loads(primary))
+        except json.JSONDecodeError:
+            if b"\0" in primary:
+                return recover_legacy_whitespace(primary)
+            raise
+        atomic_bytes(backup_path, primary)
+        atomic_bytes(checksum_path, digest(primary))
+        return state
+    primary_digest = digest(primary) if primary is not None else None
+    if primary is not None and (checksum == primary_digest or primary == backup):
+        # Identical copies complete a save interrupted before the checksum rename.
+        state = validate_state(json.loads(primary))
+        if backup != primary:
+            require_unreadable(backup)
+            atomic_bytes(backup_path, primary)
+        if checksum != primary_digest:
+            atomic_bytes(checksum_path, primary_digest)
+        return state
+    if backup is None or checksum != digest(backup):
+        raise ValueError("No verified snapshot")
+    state = validate_state(json.loads(backup))
+    require_unreadable(primary)
+    if primary is not None:
+        atomic_bytes(STATE_PATH.with_name("state.corrupt.json"), primary)
+    atomic_bytes(STATE_PATH, backup)
+    runtime["storage_recovered"] = True
+    logger.warning("Restored local configuration from verified mirror")
+    return state
+
+
 def load_state():
-    if not STATE_PATH.exists():
+    try:
+        state = read_snapshot()
+    except OSError:
+        raise storage_failure(STORAGE_IO_ERROR) from None
+    except (ValueError, RecursionError):
+        raise storage_failure(STORAGE_ERROR) from None
+    if runtime.get("error") in (STORAGE_ERROR, STORAGE_IO_ERROR):
+        runtime["error"] = None
+    if state is None:
         return {"bindings": [], "processed": {}}
-    state = json.loads(STATE_PATH.read_text())
     legacy = state.get("portal_managed") != 2
     repaired = legacy
     for binding in state.get("bindings", []):
@@ -120,16 +247,18 @@ def load_state():
     return state
 
 
-def atomic_json(path, state):
-    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_suffix(".tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as output:
-        json.dump(state, output)
-        output.flush()
-        os.fsync(output.fileno())
-    temporary.replace(path)
-    directory = os.open(DATA_DIR, os.O_RDONLY)
+def atomic_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory)
     finally:
@@ -137,7 +266,17 @@ def atomic_json(path, state):
 
 
 def save_state(state):
-    atomic_json(STATE_PATH, state)
+    try:
+        data = json.dumps(validate_state(state), allow_nan=False, separators=(",", ":")).encode()
+        # Replace the mirror BEFORE committing a new primary. An interrupted
+        # write must never leave an old grant eligible for recovery.
+        atomic_bytes(STATE_PATH.with_name("state.backup.json"), data)
+        atomic_bytes(STATE_PATH, data)
+        atomic_bytes(STATE_PATH.with_name("state.sha256"), digest(data))
+    except OSError:
+        raise storage_failure(STORAGE_IO_ERROR) from None
+    except (ValueError, TypeError, RecursionError):
+        raise storage_failure(STORAGE_ERROR) from None
 
 
 def load_control():
@@ -151,7 +290,7 @@ def save_control(journal):
     completed = [key for key, value in journal["commands"].items() if value["state"] in ("RESTORED", "REJECTED") and key not in pending]
     for key in completed[:-1000]:
         del journal["commands"][key]
-    atomic_json(STATE_PATH.with_name("control.json"), journal)
+    atomic_bytes(STATE_PATH.with_name("control.json"), json.dumps(journal).encode())
 
 
 def queue_control_result(journal, command_id, status, error=None, **evidence):
@@ -868,8 +1007,8 @@ async def _synchronize():
                 except httpx.HTTPError as error:
                     code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
                     binding["measurement_status"] = f"SMARTi avviste synkroniseringen (HTTP {code}). Prøv igjen eller kontroller serveren." if code else "Kunne ikke sende til SMARTi. Prøver igjen automatisk."
-                finally:
-                    save_state(state)
+            # The following heartbeat persists all measurement updates together.
+            # Permission, configuration and device-ID changes were saved immediately.
             consents = await heartbeat()
             await restore_pending()
             response = await client.get("/api/agent/commands")
@@ -919,6 +1058,9 @@ async def worker():
             backoff = 15
         except asyncio.CancelledError:
             raise
+        except StateUnavailable:
+            # Already reported, and the restore watchdog runs independently.
+            backoff = 15
         except Exception as error:
             # No URLs, response bodies, customer values or credentials in logs.
             runtime.update(connection="OFFLINE", error="Forbindelsen kunne ikke oppdateres. Kontroller server og tilkobling.")
@@ -934,6 +1076,10 @@ async def lifespan(_):
     while True:
         try:
             await _synchronize()
+            break
+        except StateUnavailable:
+            # Start Ingress in recovery mode. restore_pending below checks the
+            # separate command journal even without readable bindings.
             break
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
             logger.warning("Waiting for restart reconciliation (%s)", type(error).__name__)
@@ -960,6 +1106,11 @@ async def lifespan(_):
 
 
 app = FastAPI(title="SMARTi Flex Home Assistant App", lifespan=lifespan)
+
+
+@app.exception_handler(StateUnavailable)
+async def state_unavailable(request: Request, error: StateUnavailable):
+    return JSONResponse(status_code=503, content={"detail": str(error)})
 
 
 @app.middleware("http")
@@ -1005,7 +1156,17 @@ def stylesheet():
 @app.get("/status")
 async def status():
     async with state_lock:
-        state = load_state()
+        try:
+            state = load_state()
+        except StateUnavailable as error:
+            journal = load_control()
+            faults = [{"error": c["local_error"]} for c in journal["commands"].values()
+                      if c.get("local_error") and c["state"] not in ("RESTORED", "REJECTED")]
+            return {"storage_error": True, "error": str(error), "connection": "OFFLINE",
+                    "version": VERSION, "last_sync": None, "paired": False, "bindings": [],
+                    "physical_control_enabled": False, "cloud_control_enabled": False,
+                    "execution_notifications": [], "execution_notifications_available": False,
+                    "controls": faults, "pending_control_results": len(journal["outbox"])}
         journal = load_control()
         controls = [{"market_active": bool(command_id in runtime.get("market_dispatch_ids", []) and command_id in runtime.get("active_dispatch_ids", []) and cloud_control_current() and c["state"] == "ACTIVE" and not c.get("local_error") and parse_time(c["expires_at"]) > utcnow()), "device_id": c.get("device_id"), "local_id": c.get("local_id"), "status": c["state"], "expires_at": c.get("expires_at"), "error": c.get("local_error"), "restore_attempts": c.get("restore_attempts", 0), "restore_next_attempt_at": c.get("restore_next_attempt_at")} for command_id, c in journal["commands"].items() if c["state"] not in ("RESTORED", "REJECTED")]
         return {**runtime, "execution_notifications": runtime.get("execution_notifications", []) if state.get("token") else [], "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}

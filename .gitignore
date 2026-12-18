@@ -5,4 +5,10 @@ __pycache__/
 .env
 .env.*
 state.json
+state.backup.json
+state.corrupt.json
+state.sha256
+control.json
+.state.*
+.control.json.*
 .DS_Store
