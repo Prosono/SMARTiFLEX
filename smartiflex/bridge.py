@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import tempfile
@@ -27,7 +29,7 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.15"
+VERSION = "0.9.16"
 HOUR = 3600
 MAX_DURATION_SECONDS = 4 * HOUR
 CLOUD_URL = "https://flex.smarti.dev"
@@ -133,7 +135,7 @@ def validate_state(state):
                 or not isinstance(binding.get("pending_consent", {}), dict)
                 or ("pending_consent" in binding and type(binding["pending_consent"].get("enabled")) is not bool)
                 or any(type(binding[k]) is not bool for k in ("control_consent", "local_enabled",
-                       "physical_control_enabled", "pending_remove", "needs_sync") if k in binding)):
+                       "physical_control_enabled", "pending_remove", "needs_sync", "recovery_hold") if k in binding)):
             raise ValueError("Invalid binding")
         ids.add(binding["local_id"])
     return state
@@ -221,6 +223,10 @@ def load_state():
     legacy = state.get("portal_managed") != 2
     repaired = legacy
     for binding in state.get("bindings", []):
+        if binding.get("recovery_hold"):
+            # Only an acknowledged edit can release a recovered mapping.
+            binding.update(local_enabled=False, physical_control_enabled=False)
+            continue
         # Older repair paths must not reopen a disconnected or revoked binding.
         can_restore_permission = bool(state.get("token") and not binding.get("pending_consent")
             and binding.get("control_consent", True) and not binding.get("pending_remove")
@@ -284,6 +290,158 @@ def load_control():
     return json.loads(path.read_text()) if path.exists() else {"commands": {}, "outbox": []}
 
 
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate field")
+    return obj
+
+
+def read_legacy_field(decoder, text, key, pos):
+    try:
+        return decoder.raw_decode(text, pos)
+    except json.JSONDecodeError as error:
+        # Skip a whole display cache with a missing scalar. Verify its other
+        # delimiters using the JSON parser. The cache itself is discarded.
+        if (key not in ("portal_consent", "control_status", "ha_status")
+                or error.pos <= pos or error.msg != "Expecting value"):
+            raise
+        end = re.compile(r"[\x00\s]*(?=[,}\]])").match(text, error.pos)
+        if not end:
+            raise
+        patched = text[:error.pos] + "null" + text[end.end():]
+        cache, after = decoder.raw_decode(patched, pos)
+        if not isinstance(cache, dict) or after <= error.pos + 4:
+            raise
+        return None, after + len(text) - len(patched)
+
+
+def legacy_rows(text):
+    """Walk the old encoder's array from its start, never search for devices in arbitrary text."""
+    prefix = '{"bindings": ['
+    if not text.startswith(prefix):
+        return [], True
+    decoder = json.JSONDecoder(object_pairs_hook=unique_fields)
+    rows, pos = [], len(prefix)
+    while text.startswith("{", pos):
+        row = {}
+        pos += 1
+        while True:
+            try:
+                key, pos = decoder.raw_decode(text, pos)
+                if not isinstance(key, str) or key in row or not text.startswith(": ", pos):
+                    raise ValueError("Unknown binding format")
+                pos += 2
+                value, pos = read_legacy_field(decoder, text, key, pos)
+            except json.JSONDecodeError:
+                return rows + [row], True
+            row[key] = value
+            if text.startswith("}", pos):
+                rows.append(row)
+                pos += 1
+                break
+            if not text.startswith(", ", pos):
+                return rows, True
+            pos += 2
+        if text.startswith("]", pos):
+            return rows, False
+        if not text.startswith(", ", pos):
+            break
+        pos += 2
+    return rows, True
+
+
+def valid_uuid(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value))
+
+
+def recovery_binding(row):
+    # Whitelist identity and display fields only. No old secrets, device
+    # commands, queued grants, revisions or server permissions are reused.
+    if row.get("pending_remove") or not all(valid_uuid(row.get(k)) for k in ("local_id", "device_id")):
+        return None
+    if not all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 200
+               and re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", row[k]) for k in ("entity_id", "power_entity")):
+        return None
+    if not row["entity_id"].startswith(("switch.", "climate.", "number.")):
+        return None
+    name = row.get("name")
+    if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name) <= 120:
+        return None
+    watts = row.get("estimated_w")
+    duration = row.get("max_duration_seconds")
+    return {**{k: row[k] for k in ("name", "entity_id", "power_entity", "device_id", "local_id")},
+            "estimated_w": watts if type(watts) is int and 0 < watts <= 1_000_000 else None,
+            "kind": row.get("kind") if isinstance(row.get("kind"), str) and re.fullmatch(r"[A-Z_]{1,32}", row["kind"]) else None,
+            "max_duration_seconds": duration if type(duration) is int and duration in (3600, 7200, 10800, 14400) else HOUR,
+            "local_enabled": False, "control_consent": False, "physical_control_enabled": False,
+            "portal_managed": True, "recovery_hold": True}
+
+
+def recovery_installation(text, bindings, journal):
+    commands = list(journal["commands"].values())
+    if any(c["state"] not in ("RESTORED", "REJECTED") for c in commands):
+        return None
+    known = {c["installation_id"] for c in commands + journal["outbox"] if c.get("installation_id")}
+    # The old file ended with the connection fields after the simulation log.
+    # A truncated file can instead be tied to an installation by an exact
+    # three-way match with a completed local command.
+    tail = text.rpartition(', "cloud_url": ')
+    if tail[1] and len(tail[2]) < 1024 and tail[2].endswith("}"):
+        try:
+            connection = json.loads('{"cloud_url": ' + tail[2], object_pairs_hook=unique_fields)
+        except json.JSONDecodeError:
+            connection = {}
+        if (connection.get("cloud_url") == CLOUD_URL and valid_uuid(connection.get("installation_id"))
+                and set(connection) <= {"cloud_url", "installation_id", "portal_managed", "token"}):
+            site = connection["installation_id"]
+            return site if not known or known == {site} else None
+    if len(known) == 1:
+        site = next(iter(known))
+        ids = {(b["local_id"], b["device_id"], b["entity_id"]) for b in bindings}
+        if valid_uuid(site) and any(c.get("installation_id") == site and
+                (c.get("local_id"), c.get("device_id"), c.get("entity_id")) in ids for c in commands):
+            return site
+    return None
+
+
+def inspect_legacy(journal):
+    """Report a safe diagnostic and a local preview. Reading never changes a file."""
+    try:
+        if any(optional_bytes(STATE_PATH.with_name(name)) is not None
+               for name in ("state.backup.json", "state.sha256")):
+            return "En lagret kopi kan ikke bekreftes. Begge filene er bevart.", None
+        original = STATE_PATH.read_bytes()
+        text = original.decode("utf-8", errors="replace")
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as error:
+            problem = ("Filen slutter midt i oppsettet" if error.pos == len(text)
+                       else "Uleselige data i oppsettet")
+            diagnostic = f"{problem} ved tegn {error.pos + 1} ({len(original)} byte)."
+        else:
+            return "Oppsettet har et ukjent format.", None
+        if len(original) > 16 * 1024 * 1024:
+            return diagnostic, None
+        rows, partial = legacy_rows(text)
+        bindings = [b for row in rows if (b := recovery_binding(row))]
+        if not bindings:
+            return diagnostic + " Ingen komplette enhetskoblinger funnet.", None
+        for field in ("local_id", "device_id", "entity_id", "power_entity"):
+            if len({b[field] for b in bindings}) != len(bindings):
+                return diagnostic + " Flere enheter har samme kobling.", None
+        site = recovery_installation(text, bindings, journal)
+        if not site:
+            return diagnostic + " Kan ikke bekrefte opprinnelig anlegg eller avsluttet styring.", None
+        key = hmac.digest(CSRF.encode(), original + site.encode(), "sha256").hex()
+        preview = {"key": key, "partial": partial or len(bindings) != len(rows),
+                   "devices": [{k: b[k] for k in ("name", "entity_id", "power_entity")} for b in bindings]}
+        candidate = {"portal_managed": 2, "installation_id": site, "bindings": bindings, "processed": {}}
+        return diagnostic, (preview, candidate, original)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return "Kan ikke bekrefte enhetskoblingene i den lokale filen.", None
+
+
 def save_control(journal):
     # Never discard an unresolved restore or an unacknowledged result.
     pending = {r["command_id"] for r in journal["outbox"]}
@@ -311,7 +469,7 @@ def cloud_control_current():
 
 
 def locally_permitted(binding, journal):
-    return bool(binding.get("physical_control_enabled") is True and binding.get("local_enabled") and not binding.get("needs_sync")
+    return bool(not binding.get("recovery_hold") and binding.get("physical_control_enabled") is True and binding.get("local_enabled") and not binding.get("needs_sync")
         and binding.get("local_id") not in blocked_local_ids and binding.get("entity_id", "").startswith(("switch.", "climate."))
         and not any(c["state"] == "RESTORE_FAILED" and (c.get("local_id") == binding.get("local_id") or c.get("entity_id") == binding.get("entity_id")) for c in journal["commands"].values()))
 
@@ -451,7 +609,7 @@ def measurement_status(entity):
 
 def evaluate_command(command, binding, consent, *, physical_enabled=False):
     """Validate local and server permission before any service is called."""
-    if not binding or not binding.get("local_enabled") or binding.get("needs_sync"):
+    if not binding or binding.get("recovery_hold") or not binding.get("local_enabled") or binding.get("needs_sync"):
         return {"status": "REJECTED", "error": "Local participation is disabled"}
     if not consent or not consent.get("enabled") or consent.get("consent_version") != command.get("consent_version"):
         return {"status": "REJECTED", "error": "Consent changed or is unavailable"}
@@ -893,6 +1051,8 @@ async def _synchronize():
                 ready = [b["device_id"] for b in state["bindings"] if b.get("device_id") and locally_permitted(b, journal) and entities.get(b.get("entity_id"), {}).get("state") not in (None, "unknown", "unavailable") and (not b.get("entity_id", "").startswith("climate.") or "off" in entities.get(b.get("entity_id"), {}).get("attributes", {}).get("hvac_modes", []))]
                 states = []
                 for b in state["bindings"]:
+                    if b.get("recovery_hold"):
+                        continue
                     entity = entities.get(b.get("entity_id"), {})
                     b["ha_status"] = {"state": str(entity.get("state", "unavailable"))[:60], "action": str(entity.get("attributes", {}).get("hvac_action") or "")[:60], "checked_at": utcnow().isoformat()}
                     if b.get("device_id"):
@@ -917,13 +1077,17 @@ async def _synchronize():
                 update_execution_notifications(payload)
                 for b in state["bindings"]:
                     permission = permissions.get(b.get("device_id"))
+                    if b.get("recovery_hold"):
+                        continue
                     if permission:
                         if permission.get("constraints", {}).get("portal_removed"):
                             b.update(pending_remove=True, local_enabled=False,
                                 physical_control_enabled=False, control_consent=False)
                             b.pop("pending_consent", None)
                             b.pop("needs_sync", None)
-                        b["portal_consent"] = permission
+                        # Only the revision is required for the next consent
+                        # request. The full planning history stays on the server.
+                        b["portal_consent"] = {"consent_version": permission["consent_version"]}
                         b["control_status"] = permission.get("control_status")
                         if not b.get("pending_consent") and not b.get("needs_sync") and not b.get("pending_remove"):
                             b["control_consent"] = permission["enabled"]
@@ -936,6 +1100,13 @@ async def _synchronize():
             await flush_control_results(client)
             for binding in list(state["bindings"]):
                 try:
+                    if binding.get("recovery_hold"):
+                        existing = consents.get(binding.get("device_id"))
+                        if not existing or not binding.get("needs_sync") or binding.get("pending_remove"):
+                            continue
+                        constraints = existing.get("constraints", {})
+                        if constraints.get("portal_removed") or constraints.get("ha_removed"):
+                            continue
                     if binding.get("pending_remove"):
                         if any(c.get("local_id") == binding["local_id"] and c["state"] not in ("RESTORED", "REJECTED") for c in load_control()["commands"].values()):
                             # Keep the binding available to the restoration watchdog.
@@ -954,9 +1125,19 @@ async def _synchronize():
                     if binding.get("needs_sync"):
                         response = await client.post(f"/api/agent/devices/{binding['device_id']}/configuration", json={**{k: binding[k] for k in ("local_id", "name", "kind", "capabilities", "estimated_w") }, "revision": binding["revision"], "control_consent": binding.get("control_consent", False), "max_duration_seconds": binding["max_duration_seconds"], **({"installed_w": binding["estimated_w"]} if binding.get("estimated_w", 0) > 0 else {})})
                         response.raise_for_status()
+                        if binding.get("recovery_hold"):
+                            try:
+                                ack = response.json()
+                            except ValueError:
+                                continue
+                            if not isinstance(ack, dict) or ack.get("ok") is not True:
+                                continue
                         binding["needs_sync"] = False
+                        if binding.pop("recovery_hold", False):
+                            binding["local_enabled"] = True
+                        else:
+                            consents.pop(binding["device_id"], None)
                         blocked_local_ids.discard(binding["local_id"])
-                        consents.pop(binding["device_id"], None)
                         save_state(state)
                     pending_consent = binding.get("pending_consent")
                     if pending_consent:
@@ -971,7 +1152,7 @@ async def _synchronize():
                         else:
                             response.raise_for_status()
                             permission_reply = response.json()
-                            binding["portal_consent"] = permission_reply
+                            binding["portal_consent"] = {"consent_version": permission_reply["consent_version"]}
                             binding["control_consent"] = permission_reply["enabled"]
                             binding["physical_control_enabled"] = permission_reply["enabled"] and binding.get("entity_id", "").startswith(("switch.", "climate."))
                             binding.pop("pending_consent", None)
@@ -1162,7 +1343,12 @@ async def status():
             journal = load_control()
             faults = [{"error": c["local_error"]} for c in journal["commands"].values()
                       if c.get("local_error") and c["state"] not in ("RESTORED", "REJECTED")]
-            return {"storage_error": True, "error": str(error), "connection": "OFFLINE",
+            diagnostic, offer = inspect_legacy(journal) if str(error) == STORAGE_ERROR else ("", None)
+            message = ("Det lokale oppsettet er skadet. Styring og måledeling er stanset. "
+                       "Du kan gjenopprette lesbare koblinger nedenfor eller bruke en sikkerhetskopi fra før feilen."
+                       if offer else str(error))
+            return {"storage_error": True, "error": message, "connection": "OFFLINE",
+                    "storage_diagnostic": diagnostic, "recovery": offer[0] if offer else None,
                     "version": VERSION, "last_sync": None, "paired": False, "bindings": [],
                     "physical_control_enabled": False, "cloud_control_enabled": False,
                     "execution_notifications": [], "execution_notifications_available": False,
@@ -1170,6 +1356,45 @@ async def status():
         journal = load_control()
         controls = [{"market_active": bool(command_id in runtime.get("market_dispatch_ids", []) and command_id in runtime.get("active_dispatch_ids", []) and cloud_control_current() and c["state"] == "ACTIVE" and not c.get("local_error") and parse_time(c["expires_at"]) > utcnow()), "device_id": c.get("device_id"), "local_id": c.get("local_id"), "status": c["state"], "expires_at": c.get("expires_at"), "error": c.get("local_error"), "restore_attempts": c.get("restore_attempts", 0), "restore_next_attempt_at": c.get("restore_next_attempt_at")} for command_id, c in journal["commands"].items() if c["state"] not in ("RESTORED", "REJECTED")]
         return {**runtime, "execution_notifications": runtime.get("execution_notifications", []) if state.get("token") else [], "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}
+
+
+class RecoveryRequest(BaseModel):
+    key: str = Field(pattern="^[a-f0-9]{64}$", max_length=64)
+
+
+@app.post("/recover")
+async def recover(body: RecoveryRequest):
+    # The browser can confirm the exact preview, never supply bindings or
+    # credentials. Re-check the journal and file while holding both locks.
+    async with state_lock, control_lock:
+        try:
+            load_state()
+        except StateUnavailable as error:
+            if str(error) != STORAGE_ERROR:
+                raise
+        else:
+            raise HTTPException(409, "Oppsettet kan leses igjen. Oppdater siden.")
+        _, offer = inspect_legacy(load_control())
+        if not offer or not secrets.compare_digest(offer[0]["key"], body.key):
+            raise HTTPException(409, "Oppsettet har endret seg. Kontroller listen på nytt.")
+        _, state, original = offer
+        archive = STATE_PATH.with_name("state.pre-recovery.json")
+        try:
+            previous = optional_bytes(archive)
+            if previous is None:
+                atomic_bytes(archive, original)
+            if archive.read_bytes() != original or STATE_PATH.read_bytes() != original:
+                raise HTTPException(409, "Den lagrede originalen avviker. Ingen koblinger er endret.")
+            # The legacy file has no sidecars. Commit the inactive mappings
+            # first so even an interrupted write can retry or seed the mirror.
+            data = json.dumps(validate_state(state), allow_nan=False, separators=(",", ":")).encode()
+            atomic_bytes(STATE_PATH, data)
+        except OSError:
+            raise storage_failure(STORAGE_IO_ERROR) from None
+        load_state()
+        runtime.update(connection="OFFLINE", error=None, last_sync=None, storage_recovered=False)
+        logger.info("Recovered unpaired device mappings with sharing and control disabled")
+        return {"ok": True}
 
 
 class PairRequest(BaseModel):
@@ -1256,6 +1481,7 @@ async def entities():
 
 
 class BindingRequest(BaseModel):
+    confirm_recovery: bool = Field(default=False, strict=True, exclude=True)
     control_consent: bool = False
     kind: Literal["HEAT_PUMP", "EV_CHARGER", "OVEN", "WATER_HEATER", "UNDERFLOOR_HEATING", "BATTERY", "HVAC", "SAUNA", "GENERIC_LOAD"] | None = None
     # Accept legacy clients, but never let their mode override automatic sampling.
@@ -1315,6 +1541,8 @@ async def local_control(local_id: str, body: ParticipationRequest):
         binding = next((b for b in state["bindings"] if b["local_id"] == local_id), None)
         if not binding or binding.get("pending_remove"):
             raise HTTPException(404)
+        if binding.get("recovery_hold"):
+            raise HTTPException(409, "Kontroller koblingen til enheten og måleren først.")
         if body.enabled and not binding.get("entity_id", "").startswith(("switch.", "climate.")):
             raise HTTPException(422, "Denne enhetstypen støtter ikke styring ennå")
         permission = binding.get("portal_consent")
@@ -1332,7 +1560,7 @@ async def local_control(local_id: str, body: ParticipationRequest):
 
 
 @app.post("/bindings/{local_id}/remove")
-async def remove_binding(local_id: str):
+async def remove_binding(local_id: str, discard_recovery: bool = False):
     blocked_local_ids.add(local_id)
     await restore_pending(force=True, local_id=local_id)
     async with state_lock:
@@ -1342,6 +1570,13 @@ async def remove_binding(local_id: str):
             raise HTTPException(404)
         if any(c.get("local_id") == local_id and c["state"] not in ("RESTORED", "REJECTED") for c in load_control()["commands"].values()):
             raise HTTPException(409, "Styringen må gjenopprettes før enheten kan fjernes. Kontroller enheten i Home Assistant.")
+        if binding.get("recovery_hold") or discard_recovery:
+            if not binding.get("recovery_hold") or not discard_recovery or binding.get("needs_sync"):
+                raise HTTPException(409, "Kontroller statusen på koblingen på nytt.")
+            # A salvaged identifier is not evidence of which server record to disconnect.
+            state["bindings"].remove(binding)
+            save_state(state)
+            return {"ok": True, "local_only": True}
         binding.update(pending_remove=True, local_enabled=False, physical_control_enabled=False)
         save_state(state)
     return {"ok": True, "pending": True}
@@ -1363,6 +1598,10 @@ async def edit_binding(local_id: str, body: BindingRequest):
         binding = next((b for b in state["bindings"] if b["local_id"] == local_id), None)
         if not binding:
             raise HTTPException(404)
+        if binding.get("recovery_hold") and not state.get("token"):
+            raise HTTPException(409, "Koble til samme anlegg før du kontrollerer enheten.")
+        if bool(binding.get("recovery_hold")) != body.confirm_recovery:
+            raise HTTPException(409, "Kontroller koblingen og bekreft deling av målinger.")
         if any(b["local_id"] != local_id and (b["entity_id"] == body.entity_id or b["power_entity"] == body.power_entity) for b in state["bindings"]):
             raise HTTPException(409, "Enheten eller målingen brukes allerede av en annen enhet")
         if any(c.get("local_id") == local_id and c["state"] not in ("RESTORED", "REJECTED") for c in load_control()["commands"].values()):
@@ -1370,7 +1609,7 @@ async def edit_binding(local_id: str, body: BindingRequest):
         observation = sensor_observation(items[body.power_entity], binding if binding.get('power_entity') == body.power_entity else None)
         binding.update(body.model_dump(exclude_none=True))
         binding.update(observation)
-        binding["physical_control_enabled"] = body.control_consent and domain in ("switch", "climate")
+        binding["physical_control_enabled"] = not binding.get("recovery_hold") and body.control_consent and domain in ("switch", "climate")
         binding["edit_permission_repaired"] = True
         binding.update(revision=str(uuid4()), needs_sync=True, kind=body.kind or binding.get("kind", "GENERIC_LOAD"), capabilities={"switch": ["TURN_ON", "TURN_OFF"], "climate": ["SET_TEMPERATURE"], "number": []}[domain] + ["READ_POWER"], measurement_status="Endringen venter på synkronisering med SMARTi.")
         for key in ("last_observed_at", "last_power_w", "last_upload_at"):

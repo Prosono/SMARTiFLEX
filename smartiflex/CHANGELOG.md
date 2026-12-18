@@ -1,3 +1,10 @@
+## 0.9.16
+
+- Hvis oppsettet ble skadet før 0.9.15, kan appen nå vise hvilke enhetskoblinger den klarer å lese. Du velger selv om du vil hente dem tilbake. Den skadede originalen beholdes lokalt.
+- Hent en ny engangskode for samme hjem og kontroller hver kobling. Måledeling er av til koblingen er godkjent. Styring krever egen tillatelse.
+- Appen viser hvor lesingen stopper. Hvis det opprinnelige anlegget ikke kan bekreftes, må du bruke en fungerende sikkerhetskopi.
+- Appen lagrer ikke lenger en kopi av serverens planleggingshistorikk for hver enhet.
+
 ## 0.9.15
 
 - Retter en feil som fikk statussiden til å stoppe når det lokale oppsettet var skadet.

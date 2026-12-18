@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -263,3 +264,170 @@ def test_inaccessible_state_is_not_a_new_installation(restart, monkeypatch):
     status = asyncio.run(bridge.status())
     assert status["storage_error"] and "lagringsplass" in status["error"]
     assert "private details" not in str(status)
+
+
+def old_binding(index):
+    return {"name": f"Heater {index}", "entity_id": f"switch.heater_{index}",
+            "power_entity": f"sensor.power_{index}", "estimated_w": 1200,
+            "local_id": str(uuid4()), "device_id": str(uuid4()), "kind": "OVEN",
+            "control_consent": True, "physical_control_enabled": True, "local_enabled": True,
+            "needs_sync": True, "pending_consent": {"enabled": True, "version": 5},
+            "portal_consent": {"constraints": {"planning_capacity": {"buckets": {"hour": 1234}}}}}
+
+
+def damaged_file(rows, site, *, cut=False):
+    legacy = {"bindings": rows, "processed": {"old": {"status": "SIMULATED"}},
+              "cloud_url": "https://flex.smarti.dev", "token": "synthetic-credential",
+              "installation_id": site, "portal_managed": 2}
+    raw = json.dumps(legacy).encode()
+    needle = b'"hour": 1234'
+    if cut:
+        return raw[:raw.index(needle)] + b'"hour": '
+    return raw.replace(needle, b'"hour": ' + b'\x00' * 4, 1)
+
+
+def completed_command(binding, site):
+    return {"state": "RESTORED", "installation_id": site,
+            **{k: binding[k] for k in ("local_id", "device_id", "entity_id")}}
+
+
+def test_legacy_recovery_is_reviewed_local_and_restart_safe(restart, tmp_path):
+    bridge = restart()
+    site = str(uuid4())
+    rows = [old_binding(i) for i in range(6)]
+    rows[0] = {"sensor_state": "", **rows[0]}
+    probe = damaged_file(rows, site)
+    rows[0]["sensor_state"] = "x" * (157290 - probe.index(b"\x00"))
+    raw = damaged_file(rows, site)
+    with pytest.raises(json.JSONDecodeError) as exc:
+        json.loads(raw)
+    assert exc.value.pos == 157290
+    bridge.STATE_PATH.write_bytes(raw)
+    with TestClient(bridge.app, raise_server_exceptions=False) as client:
+        response = client.get("/status")
+        assert response.status_code == 200 and "157291" in response.json()["storage_diagnostic"]
+        preview = response.json()["recovery"]
+        assert not preview["partial"] and len(preview["devices"]) == 6
+        assert set(preview["devices"][0]) == {"name", "entity_id", "power_entity"}
+        for secret in (site, "synthetic-credential", "planning_capacity", rows[0]["device_id"]):
+            assert secret not in response.text
+        payload = {"key": preview["key"]}
+        assert client.post("/recover", json=payload).status_code == 403
+        client.headers["X-CSRF-Token"] = bridge.CSRF
+        assert client.post("/recover", json={"key": "0" * 64}).status_code == 409
+        assert bridge.STATE_PATH.read_bytes() == raw
+        assert client.post("/recover", json=payload).status_code == 200
+        assert client.post("/recover", json=payload).status_code == 409
+        status = client.get("/status").json()
+        assert not status["paired"] and not status.get("storage_error")
+        assert not status["physical_control_enabled"]
+    archive = tmp_path / "state.pre-recovery.json"
+    assert archive.read_bytes() == raw and archive.stat().st_mode & 0o077 == 0
+    state = restart().load_state()
+    assert state["installation_id"] == site and "token" not in state and "cloud_url" not in state
+    assert len(state["bindings"]) == len(rows)
+    for binding, old in zip(state["bindings"], rows):
+        assert all(binding[k] == old[k] for k in ("device_id", "local_id", "entity_id", "power_entity"))
+        assert binding["recovery_hold"] and not binding["local_enabled"]
+        assert not binding["control_consent"] and not binding["physical_control_enabled"]
+        assert not {"pending_consent", "needs_sync", "portal_consent", "revision"} & binding.keys()
+        assert not bridge.locally_permitted(binding, bridge.load_control())
+
+
+def test_cut_file_requires_exact_journal_match_and_preserves_outbox(restart, tmp_path):
+    bridge = restart()
+    site, row = str(uuid4()), old_binding(1)
+    bridge.STATE_PATH.write_bytes(damaged_file([row], site, cut=True))
+    assert not asyncio.run(bridge.status())["recovery"]
+    item = completed_command(row, site)
+    journal = {"commands": {"old-id": {**item, "device_id": str(uuid4())}},
+               "outbox": [{"installation_id": site, "command_id": "old-id", "id": "saved"}]}
+    bridge.save_control(journal)
+    assert not asyncio.run(bridge.status())["recovery"]
+    journal["commands"]["old-id"] = item
+    bridge.save_control(journal)
+    before = (tmp_path / "control.json").read_bytes()
+    status = asyncio.run(bridge.status())
+    assert "slutter" in status["storage_diagnostic"] and status["recovery"]["partial"]
+    asyncio.run(bridge.recover(bridge.RecoveryRequest(key=status["recovery"]["key"])))
+    assert (tmp_path / "control.json").read_bytes() == before
+    assert bridge.load_state()["installation_id"] == site
+    assert bridge.load_state()["bindings"][0]["recovery_hold"]
+
+
+@pytest.mark.parametrize("problem", ["changed", "duplicate", "different-site", "unresolved", "backup", "archived"])
+def test_conflicts_preserve_original_and_refuse_recovery(restart, tmp_path, problem):
+    bridge = restart()
+    row, site = old_binding(1), str(uuid4())
+    original = damaged_file([row], site)
+    bridge.STATE_PATH.write_bytes(original)
+    preview = asyncio.run(bridge.status())["recovery"]
+    if problem == "changed":
+        bridge.STATE_PATH.write_bytes(damaged_file([old_binding(2)], site))
+    elif problem == "duplicate":
+        bridge.STATE_PATH.write_bytes(damaged_file([row, row], site))
+    elif problem == "backup":
+        (tmp_path / "state.backup.json").write_bytes(b"invalid")
+    elif problem == "archived":
+        (tmp_path / "state.pre-recovery.json").write_bytes(b"other")
+    else:
+        item = completed_command(row, str(uuid4()) if problem == "different-site" else site)
+        if problem == "unresolved":
+            item["state"] = "RESTORE_FAILED"
+        bridge.save_control({"commands": {"id": item}, "outbox": []})
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(bridge.HTTPException) as caught:
+        asyncio.run(bridge.recover(bridge.RecoveryRequest(key=preview["key"])))
+    assert caught.value.status_code == 409
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_error_in_first_key_or_unknown_format_has_no_recovery(restart):
+    bridge = restart()
+    for damaged in (b'{"bindings": [{', b'{"bindings": [', b'{"bindings": [{"device_id": ', b'not json'):
+        bridge.STATE_PATH.write_bytes(damaged)
+        status = asyncio.run(bridge.status())
+        assert status["storage_error"] and not status["recovery"]
+
+
+def test_truncated_simulation_history_and_retry_after_write_failure(restart, tmp_path, monkeypatch):
+    bridge = restart()
+    row = old_binding(1)
+    row.pop("portal_consent")
+    site = str(uuid4())
+    bridge.save_control({"commands": {"old": completed_command(row, site)}, "outbox": []})
+    prefix = json.dumps({"bindings": [row]}).encode()[:-1]
+    raw = (prefix + b', "processed": {"simulation": ').ljust(157290)
+    bridge.STATE_PATH.write_bytes(raw)
+    preview = asyncio.run(bridge.status())["recovery"]
+    assert not preview["partial"] and len(preview["devices"]) == 1
+    request = bridge.RecoveryRequest(key=preview["key"])
+    replace = os.replace
+
+    def interrupted(src, dst):
+        if dst == bridge.STATE_PATH:
+            raise OSError("storage full")
+        replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", interrupted)
+        with pytest.raises(bridge.StateUnavailable):
+            asyncio.run(bridge.recover(request))
+    assert bridge.STATE_PATH.read_bytes() == raw
+    assert not (tmp_path / "state.backup.json").exists()
+    asyncio.run(bridge.recover(request))
+    assert (tmp_path / "state.pre-recovery.json").read_bytes() == raw
+    assert restart().load_state()["bindings"][0]["recovery_hold"]
+
+
+def test_discard_unconfirmed_row_is_local_only(restart):
+    bridge = restart()
+    row = old_binding(1)
+    bridge.STATE_PATH.write_bytes(damaged_file([row], str(uuid4())))
+    offer = asyncio.run(bridge.status())["recovery"]
+    asyncio.run(bridge.recover(bridge.RecoveryRequest(key=offer["key"])))
+    with pytest.raises(bridge.HTTPException) as blocked:
+        asyncio.run(bridge.remove_binding(row["local_id"]))
+    assert blocked.value.status_code == 409
+    result = asyncio.run(bridge.remove_binding(row["local_id"], discard_recovery=True))
+    assert result["local_only"] and not bridge.load_state()["bindings"]

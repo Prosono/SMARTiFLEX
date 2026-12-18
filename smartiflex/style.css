@@ -63,3 +63,16 @@ dialog{color:var(--text);background:var(--panel);border:1px solid var(--line);bo
 /* Portal access remains available before and after pairing. */
 .execution-notifications{margin:28px 0 10px}.execution-notifications>p{font-size:14px}.execution-notifications>a{display:inline-flex;align-items:center;min-height:44px;color:var(--focus);text-underline-offset:3px}.execution-notifications a:focus-visible{outline:2px solid var(--focus);outline-offset:4px}.execution-notice{padding:20px;margin:14px 0;border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow-wrap:anywhere}.execution-notice h3{font-size:17px;line-height:1.5;margin:0}.execution-notice[data-incident=true] h3{color:light-dark(#924807,#ffb15e)}.execution-notice p{font-size:15px;margin:8px 0 0}.execution-notice p.execution-notice-meta{font-size:12px;color:var(--muted)}
 .brand{flex-wrap:wrap}.portal-link{margin-left:auto;display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 14px;border:1px solid var(--line);border-radius:7px;color:var(--text);font-size:14px;font-weight:600;text-decoration:none}.portal-link:hover{border-color:var(--orange)}.portal-link:focus-visible{outline:2px solid var(--focus);outline-offset:4px}@media(max-width:420px){.portal-link{margin-left:0}}
+
+#storage-diagnostic, #review-hint, #recovery { margin-bottom: 20px; overflow-wrap: anywhere; }
+#storage-diagnostic { color: var(--muted); font-size: 14px; }
+#review-hint, #recovery-partial { padding: 10px 16px; border-left: 3px solid var(--orange); background: var(--panel); }
+#recovery { display: grid; gap: 16px; padding: clamp(16px, 4vw, 32px); border: 1px solid var(--line); background: var(--panel); }
+#recovery h2 { font-size: 19px; }
+#recovery ol { margin: 0; padding-left: 1.3em; }
+#recovery li + li { margin-top: 6px; }
+#recovery-devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; list-style: none; margin: 0; padding: 0; }
+#recovery-devices li { display: grid; align-content: start; gap: 4px; margin: 0; padding: 12px 16px; background: var(--bg); border-radius: 7px; }
+#recovery-devices small { color: var(--muted); }
+#recover { justify-self: start; max-width: 100%; white-space: normal; }
+#recovery-feedback { color: light-dark(#971a11, #ffb7b2); }

@@ -1,5 +1,18 @@
 ## Hvis SMARTi Flex ikke kan lese oppsettet
 
+### Hent tilbake enhetskoblinger fra et skadet eldre oppsett
+
+Fra 0.9.16 kan appen vise en forhåndsvisning når den finner lesbare enhetskoblinger og kan knytte dem til det opprinnelige anlegget. Den skadede filen forblir urørt mens du ser gjennom listen.
+
+1. Sammenlign enhetene og effektmålerne i listen med det du forventer. Hvis listen er ufullstendig, sjekk først om du har en fungerende sikkerhetskopi under Innstillinger → System → Sikkerhetskopier i Home Assistant.
+2. Velg «Gjenopprett enhetskoblinger» for å lagre koblingene som vises. Appen tar vare på originalfilen lokalt. Tidligere tilkoblingsnøkler og styringstillatelser brukes ikke på nytt.
+3. Åpne Min side → Enheter og integrasjoner → Integrasjoner → Home Assistant. Velg «Generer ny kode» for det samme hjemmet. Skriv koden i HA-appen.
+4. Åpne hver enhet og velg «Kontroller kobling». Bekreft riktig enhet, effektmåler, maksimal effekt og tidsgrense. Godkjenn måledeling når oppsettet stemmer. Styring er et separat valg som er av som standard.
+
+Hvis ingen liste vises, ta vare på den korte feilmeldingen med filstørrelse og tegnnummer. Unngå å avinstallere appen eller opprette et nytt hjem.
+
+### Automatisk gjenoppretting og sikkerhetskopier
+
 Fra versjon 0.9.15 lagrer appen en kontrollert kopi av det siste lesbare oppsettet. Hvis hovedfilen blir uleselig, kan appen gjenopprette en kopi som stemmer med den lagrede sjekksummen. Kontroller enhetene og styringstillatelsene etter gjenoppretting.
 
 Hvis appen stopper ny styring og paring, må du kontrollere enhetene i Home Assistant. Ved en lagringsfeil må du også kontrollere ledig plass. Appen fortsetter å prøve å tilbakeføre pågående styring fra den separate journalen.
