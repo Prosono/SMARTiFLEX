@@ -22,9 +22,11 @@ async function request(path,method='GET',body) {
 }
 function controls(){
   const disabled=pending||Boolean(snapshot?.storage_error);
+  const confirmNew=!editing&&snapshot?.requires_new_confirmation===true;
+  $('#new-device-note').hidden=$('#new-device-confirmation').hidden=!confirmNew;
   document.querySelectorAll('button').forEach(b=>b.disabled=disabled || b.dataset.unavailable==='true');
   $('#recover').disabled=pending||!recoveryPreview;
-  $('#next').disabled=disabled || (step===1?!device:step===2?!sensor:!$('#confirm').checked);
+  $('#next').disabled=disabled || (step===1?!device:step===2?!sensor:!$('#confirm').checked||(confirmNew&&!$('#confirm-new').checked));
 }
 async function action(fn){
   if(pending||snapshot?.storage_error)return;
@@ -54,6 +56,7 @@ function drawChoices(){
   for(const [selector,list,text] of [['#devices',ds,'Ingen enheter passer søket. Prøv et annet navn.'],['#sensors',ss,'Ingen ledige effektmålinger funnet. Legg til en effektsensor i W eller kW i Home Assistant først, og prøv igjen.']]){if(!list.length){const p=document.createElement('p');p.className='empty';p.textContent=text;$(selector).append(p);}}
 }
 function showStep(next){
+  if(next<3)$('#confirm-new').checked=false;
   if(editing?.recovery_hold&&next<3){
     $('#confirm').checked=false;
     $('#control-consent').checked=false;
@@ -82,7 +85,7 @@ function durationLabel(seconds){
 async function start(binding=null){
   if(binding){
     binding=snapshot?.bindings.find(b=>b.local_id===binding.local_id);
-    if(!snapshot?.paired||!binding)return;
+    if(!snapshot?.paired||!binding||binding.registration_conflict||binding.recovery_unavailable)return;
   }
   await action(async()=>{
     $('#add').textContent='Henter enheter …';
@@ -145,12 +148,15 @@ function renderBindings(){
     const raw=document.createElement('small');raw.textContent=b.sensor_state!==undefined?`Sist rapportert av Home Assistant: ${b.sensor_state} ${b.sensor_unit||''} · ${b.sensor_observed_at?new Date(b.sensor_observed_at).toLocaleString('nb-NO'):'ukjent tidspunkt'}`:'';
     const changed=document.createElement('small');changed.textContent=b.sensor_value_changed_at?`Verdien endret seg sist ${new Date(b.sensor_value_changed_at).toLocaleString('nb-NO')}`:'';
     const cadence=document.createElement('small');cadence.textContent=`Automatisk rapportering · ${{periodic:'gjentatte rapporter registrert',on_change:'rapporter ved verdiendring registrert'}[b.detected_reporting_mode]||'observerer sensorens oppdateringer'}`;
-    const category=document.createElement('small');category.textContent=deviceKinds[b.kind]||'Velg enhetstype når du redigerer koblingen';
+    const rating=b.recovery_hold&&Number.isInteger(b.estimated_w)&&b.estimated_w>0?' · '+b.estimated_w.toLocaleString('nb-NO')+' W':'';
+    const category=document.createElement('small');category.textContent=(deviceKinds[b.kind]||'Velg enhetstype når du redigerer koblingen')+rating;
     const actual=document.createElement('small');actual.textContent=haStatus(b.ha_status);
     if(b.recovery_hold){
-      const entity=document.createElement('small');entity.textContent='Enhet · '+b.entity_id;
-      const power=document.createElement('small');power.textContent='Effektmåling · '+b.power_entity;
+      const entity=document.createElement('small');entity.textContent=b.entity_id?'Enhet · '+b.entity_id:'Velg enheten i Home Assistant.';
+      const power=document.createElement('small');power.textContent=b.power_entity?'Effektmåling · '+b.power_entity:'Velg effektmålingen som tilhører enheten.';
       copy.append(name,category,entity,power);
+    }else if(b.registration_conflict){
+      copy.append(name,category);
     }else copy.append(name,category,status,actual,duration,diagnostic,reading,raw,changed,cadence);
     const control=(snapshot.controls||[]).find(c=>c.local_id===b.local_id);
     const marketActive=!b.recovery_hold&&control?.market_active===true && Date.parse(control.expires_at)>Date.now();
@@ -163,13 +169,13 @@ function renderBindings(){
       if(control.restore_attempts)controlStatus.textContent+=` · ${control.restore_attempts} tilbakeføringsforsøk`;
       if(control.restore_next_attempt_at)controlStatus.textContent+=` · neste kontroll ${new Date(control.restore_next_attempt_at).toLocaleTimeString('nb-NO')}`;
     }
-    if(!b.recovery_hold||control?.error)copy.append(controlStatus);
+    if((!b.recovery_hold&&!b.registration_conflict)||control?.error)copy.append(controlStatus);
     const actions=document.createElement('div');actions.className='binding-actions';
     const remove=document.createElement('button');remove.className='quiet';remove.textContent=b.pending_remove?'Fjerning venter på forbindelse':'Fjern enhet';remove.dataset.unavailable=String(!!b.pending_remove);
     remove.onclick=()=>{if(confirm(`Fjerne ${b.name} fra SMARTi Flex-appen? Måledeling og styring stoppes. Enheten i Home Assistant og tidligere historikk beholdes.`))void action(async()=>{await request('bindings/'+b.local_id+'/remove','POST');await refresh();message('Enheten er stoppet lokalt. Frakoblingen synkroniseres med SMARTi Flex.');});};
     const edit=document.createElement('button');edit.textContent=b.recovery_hold?'Kontroller kobling':'Endre enhet og effektsensor';
     edit.onclick=()=>{hideDevice();return start(b);};
-    if(!b.recovery_hold){
+    if(!b.recovery_hold&&!b.registration_conflict){
       const permissionButton=document.createElement('button');permissionButton.className='quiet';
       permissionButton.textContent=b.control_consent?'Trekk tilbake styringstillatelse':'Gi tillatelse til styring';
       permissionButton.dataset.unavailable=String(!b.device_id||!!b.pending_remove);
@@ -181,7 +187,14 @@ function renderBindings(){
       };
       actions.append(permissionButton);
     }
-    if(b.recovery_hold){
+    if(b.registration_conflict){
+      remove.textContent='Forkast lokal kopi';
+      remove.onclick=()=>{
+        if(confirm('Forkaste den uregistrerte kopien? Den eksisterende SMARTi-enheten og historikken beholdes.')){
+          void action(async()=>{await request('bindings/'+b.local_id+'/remove','POST');await refresh();message('Kopien er fjernet. Åpne den eksisterende enheten og velg «Kontroller kobling».');});
+        }
+      };
+    }else if(b.recovery_hold){
       remove.textContent='Forkast lokal kobling';
       remove.dataset.unavailable=String(!!b.needs_sync);
       remove.onclick=()=>{
@@ -190,12 +203,13 @@ function renderBindings(){
         }
       };
     }
-    actions.append(edit,remove);
+    if(!b.registration_conflict&&!b.recovery_unavailable)actions.append(edit);
+    actions.append(remove);
     row.append(copy,actions);
     const tile=document.createElement('button');tile.className='device-tile control-ring';const shared=controlState(b);tile.dataset.control=shared.color;tile.dataset.id=b.local_id;tile.setAttribute('aria-haspopup','dialog');tile.setAttribute('aria-label',b.name+' – åpne innstillinger');
     if(marketActive){tile.classList.add('market-controlling');tile.dataset.control='green';tile.setAttribute('aria-label',b.name+' – '+marketLabel+' – åpne innstillinger');}
     const top=document.createElement('span');top.className='device-tile-top';const arrow=document.createElement('span');arrow.textContent='↗';arrow.setAttribute('aria-hidden','true');top.append(deviceIcon(b.kind),arrow);
-    const kind=document.createElement('span');kind.className='device-tile-kind';kind.textContent=deviceKinds[b.kind]||'Enhet';
+    const kind=document.createElement('span');kind.className='device-tile-kind';kind.textContent=(deviceKinds[b.kind]||'Enhet')+rating;
     const title=document.createElement('strong');title.className='device-tile-name';title.textContent=b.name;
     const state=document.createElement('span');state.className='device-tile-status';
     const recentUpload=b.last_upload_at && Date.now()-Date.parse(b.last_upload_at)<120000;
@@ -203,7 +217,7 @@ function renderBindings(){
     if(marketActive){state.textContent='● '+marketLabel;state.classList.add('market-active-label');state.title=controlStatus.textContent;}
     const bottom=document.createElement('span');bottom.className='device-tile-bottom';
     const power=document.createElement('span');const label=document.createElement('small');label.textContent='Siste kjente effekt';const value=document.createElement('strong');value.textContent=typeof b.last_power_w==='number'&&Number.isFinite(b.last_power_w)?(b.last_power_w/1000).toLocaleString('nb-NO',{maximumFractionDigits:3})+' kW':'–';power.append(label,value);
-    const hint=document.createElement('span');hint.className='device-tile-hint';hint.textContent=b.recovery_hold?'Kontroller kobling':'Innstillinger';
+    const hint=document.createElement('span');hint.className='device-tile-hint';hint.textContent=b.recovery_hold&&!b.recovery_unavailable?'Kontroller kobling':'Innstillinger';
     if(!b.recovery_hold)bottom.append(power);
     bottom.append(hint);tile.append(top,kind,title,state,Object.assign(document.createElement('small'),{textContent:shared.reason}));
     if(!b.recovery_hold)tile.append(actual.cloneNode(true));
@@ -345,7 +359,7 @@ async function refresh(){
     'Enhetskoblingene er gjenopprettet. Hent en ny engangskode for samme hjem på Min side. Etter tilkobling må du kontrollere hver kobling før måledeling og eventuell styring kan starte.':
     `Oppsettet for ${snapshot.bindings.length} enheter er bevart. Koble til samme anlegg i SMARTi-portalen for å gjenoppta tilkoblingen.`;
   $('#setup').hidden=snapshot.paired;$('#connected').hidden=!snapshot.paired;
-  if(editing&&!$('#wizard').hidden&&(!snapshot.paired||!snapshot.bindings.some(b=>b.local_id===editing.local_id&&!!b.recovery_hold===!!editing.recovery_hold))){
+  if(editing&&!$('#wizard').hidden&&(!snapshot.paired||!snapshot.bindings.some(b=>b.local_id===editing.local_id&&!b.registration_conflict&&!b.recovery_unavailable&&b.recovery_version===editing.recovery_version&&!!b.recovery_hold===!!editing.recovery_hold))){
     $('#wizard').hidden=true;
     editing=device=sensor=null;
   }
@@ -357,7 +371,7 @@ async function refresh(){
   $('#server-address').textContent=snapshot.cloud_url||'';renderBindings();renderExecutionNotices();const fault=(snapshot.controls||[]).find(c=>c.error);if(fault)message(fault.error,true);else if(snapshot.error)message(snapshot.error,true);controls();
 }
 $('#add').onclick=()=>start();$('#cancel').onclick=close;$('#back').onclick=()=>showStep(step-1);
-$('#device-search').oninput=drawChoices;$('#sensor-search').oninput=drawChoices;$('#confirm').onchange=controls;
+$('#device-search').oninput=drawChoices;$('#sensor-search').oninput=drawChoices;$('#confirm').onchange=$('#confirm-new').onchange=controls;
 $('#power').oninput=()=>syncPowerSlider();
 $('#power-slider').oninput=()=>{$('#power').value=$('#power-slider').value;syncPowerSlider();};
 $('#next').onclick=()=>{
@@ -365,7 +379,7 @@ $('#next').onclick=()=>{
   if(step===1){showStep(2);return;}
   if(step===2){
     void action(async()=>{
-      if(!editing)$('#device-name').value=device.name;
+      if(!editing)$('#device-name').value=device.name===device.entity_id?'':device.name;
       const selected=sensor.entity_id;
       $('#power-help').textContent='Henter effektforslag fra sensorhistorikken …';
       let insight;
@@ -373,7 +387,7 @@ $('#next').onclick=()=>{
       catch{insight={suggested_w:null,message:'Historikken er ikke tilgjengelig. Oppgi maksimal effekt manuelt.'};}
       if(sensor?.entity_id!==selected)return;
       // Keep an existing confirmed rating unless the user selected another sensor.
-      if(!editing || editing.power_entity!==selected || !editing.estimated_w)$('#power').value=insight.suggested_w||'';
+      if(!editing || (editing.power_entity&&editing.power_entity!==selected) || !editing.estimated_w)$('#power').value=insight.suggested_w||'';
       syncPowerSlider(true);
       $('#power-help').textContent=insight.message+(insight.suggested_w?` Forslag: ${insight.suggested_w} W (${insight.periods} døgn med historikk).`:'');
       showStep(3);
@@ -382,7 +396,17 @@ $('#next').onclick=()=>{
   const name=$('#device-name'),power=$('#power');if(!name.reportValidity()||!$('#device-kind').reportValidity()||!power.reportValidity()||!$('#duration').reportValidity())return;
   if(!name.value.trim()){message('Gi enheten et navn.',true);name.focus();return;}
   if(editing?.recovery_hold&&!$('#confirm').checked)return;
-  void action(async()=>{await request(editing?'bindings/'+editing.local_id+'/edit':'bindings','POST',{entity_id:device.entity_id,power_entity:sensor.entity_id,name:name.value.trim(),kind:$('#device-kind').value,estimated_w:Number(power.value)||0,max_duration_seconds:Number($('#duration').value),control_consent:$('#control-consent').checked,...(editing?.recovery_hold?{confirm_recovery:true}:{})});close();await refresh();message(`${name.value.trim()} er ${editing?'oppdatert':'lagt til'}. Tillatelsen synkroniseres automatisk med SMARTi Flex.`);});
+  const confirmation=editing?.recovery_hold?{confirm_recovery:true,recovery_version:editing.recovery_version}:
+    !editing&&snapshot?.requires_new_confirmation?{confirmed_new:$('#confirm-new').checked}:{};
+  if(confirmation.confirmed_new===false)return;
+  void action(async()=>{
+    const id=editing?.local_id;
+    await request(editing?'bindings/'+id+'/edit':'bindings','POST',{entity_id:device.entity_id,power_entity:sensor.entity_id,name:name.value.trim(),kind:$('#device-kind').value,estimated_w:Number(power.value)||0,max_duration_seconds:Number($('#duration').value),control_consent:$('#control-consent').checked,...confirmation});
+    close();await refresh();
+    const saved=snapshot.bindings.find(b=>id?b.local_id===id:b.entity_id===device.entity_id);
+    if(saved?.registration_conflict||saved?.recovery_conflict||saved?.recovery_unavailable)return message(controlState(saved).reason,true);
+    message(`${name.value.trim()} er ${id?'oppdatert':'lagt til'}. Tillatelsen synkroniseres automatisk med SMARTi Flex.`);
+  });
 };
 $('#pair').onsubmit=e=>{e.preventDefault();const form=e.currentTarget;void action(async()=>{await request('pair','POST',Object.fromEntries(new FormData(form)));form.reset();await refresh();message(snapshot.bindings.some(b=>b.recovery_hold)?'Du er koblet til igjen. Kontroller de gjenopprettede koblingene.':snapshot.bindings.length?'Du er koblet til igjen. Enhetene og oppsettet er bevart. Kontroller styringstillatelsene.':'Du er koblet til. Legg til den første enheten din.');});};
 $('#disconnect').onclick=()=>{if(confirm('Koble fra SMARTi Flex? Måledeling og styring stoppes. Enhetene og oppsettet beholdes når du kobler til samme anlegg igjen. Trekk også tilbake tilgangen i SMARTi-portalen.'))void action(async()=>{await request('disconnect','POST');close();await refresh();});};
@@ -421,6 +445,9 @@ function haStatus(status){
 }
 
 function controlState(b){
+  if(b.registration_conflict)return {color:'orange',label:'Mulig kopi',reason:'Enheten finnes kanskje allerede. Forkast den lokale kopien og kontroller koblingen på den eksisterende enheten. Er det en annen enhet, velg «Legg til enhet» etterpå.'};
+  if(b.recovery_unavailable)return {color:'orange',label:'Utilgjengelig',reason:'Enheten er ikke lenger tilgjengelig i SMARTi Flex. Måledeling og styring er av.'};
+  if(b.recovery_conflict)return {color:'orange',label:'Kontroller på nytt',reason:'Enheten er endret eller under styring. Måledeling og styring er av. Kontroller koblingen på nytt når styringen er ferdig.'};
   if(b.recovery_hold&&b.pending_remove)return {color:'orange',label:'Fjerning venter på forbindelse',reason:'Måledeling og styring er av.'};
   if(b.recovery_hold&&b.needs_sync)return {color:'orange',label:'Venter på synkronisering',reason:'Måledeling og styring er av mens SMARTi Flex kontrollerer koblingen.'};
   if(b.recovery_hold)return {color:'orange',label:'Må kontrolleres',reason:'Måledeling og styring er av. Kontroller enheten og effektmålingen før du godkjenner koblingen.'};

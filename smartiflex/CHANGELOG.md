@@ -1,3 +1,9 @@
+## 0.9.17
+
+- Etter reinstallasjon kan du koble til enhetene som allerede finnes i samme hjem. Velg «Kontroller kobling» på hver enhet for å beholde historikken.
+- Velg riktig enhet og effektmåler i Home Assistant. Måledeling starter først når koblingen er bekreftet. Styring krever egen tillatelse.
+- Hvis det finnes uavklarte koblinger, ber appen deg bekrefte at en ny enhet faktisk er en annen enhet. To enheter kan ha samme navn.
+
 ## 0.9.16
 
 - Hvis oppsettet ble skadet før 0.9.15, kan appen nå vise hvilke enhetskoblinger den klarer å lese. Du velger selv om du vil hente dem tilbake. Den skadede originalen beholdes lokalt.

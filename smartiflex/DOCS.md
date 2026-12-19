@@ -1,3 +1,11 @@
+## Etter reinstallasjon
+
+1. Hent en ny engangskode under «Enheter og integrasjoner» for det samme hjemmet i SMARTi Flex. Koble til med koden i Home Assistant.
+2. Se under «Dine enheter» før du legger til noe nytt. Åpne den eksisterende enheten og velg «Kontroller kobling». Hvis to har samme navn, sammenlign type og effekt før du velger.
+3. Velg enhet og effektmåler i Home Assistant. Kontroller effekten og tidsgrensen og godkjenn måledelingen. Velg separat om du ønsker å tillate styring.
+
+Den eksisterende enheten beholder historikken. Hvis du er usikker på hvilken enhet du skal velge, lar du koblingen stå ubekreftet. Enheter med uavklart styring kan først kobles til når styringen er avklart.
+
 ## Hvis SMARTi Flex ikke kan lese oppsettet
 
 ### Hent tilbake enhetskoblinger fra et skadet eldre oppsett

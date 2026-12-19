@@ -29,7 +29,7 @@ logger.propagate = False
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 STATE_PATH = DATA_DIR / "state.json"
 CSRF = secrets.token_urlsafe(32)
-VERSION = "0.9.16"
+VERSION = "0.9.17"
 HOUR = 3600
 MAX_DURATION_SECONDS = 4 * HOUR
 CLOUD_URL = "https://flex.smarti.dev"
@@ -124,6 +124,8 @@ def digest(data):
 def validate_state(state):
     if (not isinstance(state, dict) or not isinstance(state.get("bindings"), list)
             or not isinstance(state.get("processed", {}), dict)
+            or not isinstance(state.get("discarded_recovery_ids", []), list)
+            or any(not valid_uuid(k) for k in state.get("discarded_recovery_ids", []))
             or state.get("portal_managed", 2) not in (1, 2)
             or any(not isinstance(state.get(k, ""), str) for k in ("token", "installation_id", "cloud_url"))):
         raise ValueError("Invalid configuration")
@@ -132,10 +134,12 @@ def validate_state(state):
         if (not isinstance(binding, dict) or not isinstance(binding.get("local_id"), str)
                 or not binding["local_id"] or binding["local_id"] in ids
                 or not isinstance(binding.get("entity_id", ""), str)
+                or type(binding.get("recovery_version", 0)) is not int or binding.get("recovery_version", 0) < 0
                 or not isinstance(binding.get("pending_consent", {}), dict)
                 or ("pending_consent" in binding and type(binding["pending_consent"].get("enabled")) is not bool)
                 or any(type(binding[k]) is not bool for k in ("control_consent", "local_enabled",
-                       "physical_control_enabled", "pending_remove", "needs_sync", "recovery_hold") if k in binding)):
+                       "physical_control_enabled", "pending_remove", "needs_sync", "recovery_hold",
+                       "registration_conflict", "confirmed_new") if k in binding)):
             raise ValueError("Invalid binding")
         ids.add(binding["local_id"])
     return state
@@ -223,7 +227,7 @@ def load_state():
     legacy = state.get("portal_managed") != 2
     repaired = legacy
     for binding in state.get("bindings", []):
-        if binding.get("recovery_hold"):
+        if binding.get("recovery_hold") or binding.get("registration_conflict"):
             # Only an acknowledged edit can release a recovered mapping.
             binding.update(local_enabled=False, physical_control_enabled=False)
             continue
@@ -355,27 +359,71 @@ def valid_uuid(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value))
 
 
-def recovery_binding(row):
+def recovery_binding(row, *, from_cloud=False):
     # Whitelist identity and display fields only. No old secrets, device
     # commands, queued grants, revisions or server permissions are reused.
-    if row.get("pending_remove") or not all(valid_uuid(row.get(k)) for k in ("local_id", "device_id")):
+    if not isinstance(row, dict) or row.get("pending_remove") or not all(valid_uuid(row.get(k)) for k in ("local_id", "device_id")):
         return None
-    if not all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 200
-               and re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", row[k]) for k in ("entity_id", "power_entity")):
-        return None
-    if not row["entity_id"].startswith(("switch.", "climate.", "number.")):
-        return None
+    if from_cloud:
+        version = row.get("consent_version")
+        if type(version) is not int or version < 0:
+            return None
+        # Only the person in HA can identify the local switch and sensor.
+        mapping = {"entity_id": "", "power_entity": "", "recovery_version": version}
+    else:
+        if not all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 200
+                   and re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", row[k]) for k in ("entity_id", "power_entity")):
+            return None
+        if not row["entity_id"].startswith(("switch.", "climate.", "number.")):
+            return None
+        mapping = {k: row[k] for k in ("entity_id", "power_entity")}
     name = row.get("name")
     if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name) <= 120:
         return None
     watts = row.get("estimated_w")
     duration = row.get("max_duration_seconds")
-    return {**{k: row[k] for k in ("name", "entity_id", "power_entity", "device_id", "local_id")},
+    return {**mapping, **{k: row[k] for k in ("name", "device_id", "local_id")},
             "estimated_w": watts if type(watts) is int and 0 < watts <= 1_000_000 else None,
             "kind": row.get("kind") if isinstance(row.get("kind"), str) and re.fullmatch(r"[A-Z_]{1,32}", row["kind"]) else None,
             "max_duration_seconds": duration if type(duration) is int and duration in (3600, 7200, 10800, 14400) else HOUR,
             "local_enabled": False, "control_consent": False, "physical_control_enabled": False,
             "portal_managed": True, "recovery_hold": True}
+
+
+def offer_cloud_devices(state, rows):
+    reported = set()
+    if not isinstance(rows, list):
+        return reported
+    # An interrupted registration may already have committed in the cloud.
+    # Let the normal idempotent retry obtain its server ID. Never replace a
+    # retained mapping, pending removal or unacknowledged configuration.
+    known_local = {b["local_id"]: b for b in state["bindings"]}
+    known_server = {b.get("device_id") for b in state["bindings"]}
+    known_server.update(state.get("discarded_recovery_ids", []))
+    for row in rows:
+        candidate = recovery_binding(row, from_cloud=True)
+        if not candidate:
+            continue
+        reported.add(candidate["local_id"])
+        existing = known_local.get(candidate["local_id"])
+        if (existing and existing.get("device_id") == candidate["device_id"]
+                and existing.get("recovery_hold") and "recovery_version" not in existing):
+            # A local recovery from 0.9.16 predates version checks. A pending
+            # grant cannot be upgraded to a newer consent without review.
+            if existing.get("needs_sync"):
+                existing.update(needs_sync=False, control_consent=False, recovery_conflict=True)
+            existing["recovery_version"] = candidate["recovery_version"]
+        if candidate["local_id"] in known_local or candidate["device_id"] in known_server:
+            continue
+        state["bindings"].append(candidate)
+        known_local[candidate["local_id"]] = candidate
+        known_server.add(candidate["device_id"])
+    return reported
+
+
+def requires_new_confirmation(state):
+    return bool(state.get("discarded_recovery_ids") or state.get("unresolved_recovery")) or any(
+        b.get("recovery_hold") for b in state["bindings"])
 
 
 def recovery_installation(text, bindings, journal):
@@ -1038,6 +1086,15 @@ async def restore_watchdog():
         await asyncio.sleep(2)
 
 
+def cloud_configuration(binding):
+    # Explicit allowlist. HA entity and sensor identifiers stay local.
+    payload = {k: binding[k] for k in ("local_id", "name", "kind", "capabilities", "estimated_w", "max_duration_seconds")}
+    payload.update(management_source="home_assistant", control_consent=binding.get("control_consent", False))
+    if binding["estimated_w"] > 0:
+        payload["installed_w"] = binding["estimated_w"]
+    return payload
+
+
 async def _synchronize():
     async with state_lock:
         state = load_state()
@@ -1046,12 +1103,15 @@ async def _synchronize():
         base = cloud_url(state["cloud_url"])
         async with httpx.AsyncClient(base_url=base, headers={"Authorization": f"Bearer {state['token']}"}, timeout=10, follow_redirects=False) as client:
             entities = {e["entity_id"]: e for e in await ha_states()}
+            reported_local_ids = set()
+            supports_recovery = False
             async def heartbeat():
+                nonlocal supports_recovery
                 journal = load_control()
                 ready = [b["device_id"] for b in state["bindings"] if b.get("device_id") and locally_permitted(b, journal) and entities.get(b.get("entity_id"), {}).get("state") not in (None, "unknown", "unavailable") and (not b.get("entity_id", "").startswith("climate.") or "off" in entities.get(b.get("entity_id"), {}).get("attributes", {}).get("hvac_modes", []))]
                 states = []
                 for b in state["bindings"]:
-                    if b.get("recovery_hold"):
+                    if b.get("recovery_hold") or b.get("registration_conflict"):
                         continue
                     entity = entities.get(b.get("entity_id"), {})
                     b["ha_status"] = {"state": str(entity.get("state", "unavailable"))[:60], "action": str(entity.get("attributes", {}).get("hvac_action") or "")[:60], "checked_at": utcnow().isoformat()}
@@ -1073,11 +1133,31 @@ async def _synchronize():
                                 item["stop_reason"] = "server_dispatch_stopped"
                     save_control(journal)
                 permissions = {d["id"]: d for d in payload["devices"]}
+                supports_recovery = isinstance(payload.get("recovery_devices"), list)
+                reported_local_ids.update(offer_cloud_devices(state, payload.get("recovery_devices")))
+                # During a control operation the server can withhold a
+                # candidate. Don't interpret that as a clean installation.
+                known = {b.get("device_id") for b in state["bindings"]}
+                state["unresolved_recovery"] = any(
+                    did not in known and not any(d.get("constraints", {}).get(key)
+                        for key in ("ha_removed", "portal_removed", "partner_registered"))
+                    for did, d in permissions.items())
                 runtime["connection_status"] = payload.get("connection_status")
                 update_execution_notifications(payload)
                 for b in state["bindings"]:
                     permission = permissions.get(b.get("device_id"))
                     if b.get("recovery_hold"):
+                        if "recovery_version" in b:
+                            flags = (permission or {}).get("constraints", {})
+                            if not permission or flags.get("portal_removed") or flags.get("ha_removed"):
+                                b.update(needs_sync=False, control_consent=False, recovery_unavailable=True)
+                            elif not b.get("needs_sync"):
+                                # A pending revision must retry with the original version
+                                # even if the server committed it but its ACK was lost.
+                                b.pop("recovery_unavailable", None)
+                                version = permission.get("consent_version")
+                                if type(version) is int and version >= 0:
+                                    b["recovery_version"] = version
                         continue
                     if permission:
                         if permission.get("constraints", {}).get("portal_removed"):
@@ -1101,6 +1181,11 @@ async def _synchronize():
             for binding in list(state["bindings"]):
                 try:
                     if binding.get("recovery_hold"):
+                        # A rolled-back server accepts unknown fields, so a 200
+                        # alone cannot confirm that recovery_version was checked.
+                        if valid_uuid(binding["local_id"]) and (
+                                not supports_recovery or "recovery_version" not in binding):
+                            continue
                         existing = consents.get(binding.get("device_id"))
                         if not existing or not binding.get("needs_sync") or binding.get("pending_remove"):
                             continue
@@ -1117,13 +1202,40 @@ async def _synchronize():
                         state["bindings"].remove(binding)
                         save_state(state)
                         continue
+                    if binding.get("registration_conflict"):
+                        continue
                     if not binding.get("device_id"):
-                        response = await client.post("/api/agent/devices", json={**{k: binding[k] for k in ("local_id", "name", "kind", "capabilities", "estimated_w")}, "control_consent": binding.get("control_consent", False), "max_duration_seconds": binding["max_duration_seconds"], **({"installed_w": binding["estimated_w"]} if binding.get("estimated_w", 0) > 0 else {})})
+                        # Pre-upgrade queued registrations never bypass the API's
+                        # duplicate check. Re-evaluate after the first heartbeat.
+                        confirmed = binding.get("confirmed_new") or ("confirmed_new" in binding and not requires_new_confirmation(state))
+                        # A candidate surfaced after the user opened the wizard.
+                        # Only retry if the cloud already has this exact UUID.
+                        needs_review = (requires_new_confirmation(state) and not confirmed
+                                        and binding["local_id"] not in reported_local_ids)
+                        config = cloud_configuration(binding)
+                        if confirmed:
+                            config["confirmed_new"] = True
+                        response = None if needs_review else await client.post("/api/agent/devices", json=config)
+                        if response is None or response.status_code == 409:
+                            binding.update(registration_conflict=True, local_enabled=False,
+                                           physical_control_enabled=False, control_consent=False)
+                            save_state(state)
+                            continue
                         response.raise_for_status()
                         binding["device_id"] = response.json()["id"]
+                        binding.pop("confirmed_new", None)
                         save_state(state)
                     if binding.get("needs_sync"):
-                        response = await client.post(f"/api/agent/devices/{binding['device_id']}/configuration", json={**{k: binding[k] for k in ("local_id", "name", "kind", "capabilities", "estimated_w") }, "revision": binding["revision"], "control_consent": binding.get("control_consent", False), "max_duration_seconds": binding["max_duration_seconds"], **({"installed_w": binding["estimated_w"]} if binding.get("estimated_w", 0) > 0 else {})})
+                        config = cloud_configuration(binding)
+                        if "recovery_version" in binding:
+                            config["recovery_version"] = binding["recovery_version"]
+                        response = await client.post(f"/api/agent/devices/{binding['device_id']}/configuration", json={**config, "revision": binding["revision"]})
+                        if "recovery_version" in binding and response.status_code in (404, 409):
+                            # A conflicting edit must be reconfirmed against the
+                            # new version, never retried with a refreshed grant.
+                            binding.update(needs_sync=False, control_consent=False, recovery_conflict=True)
+                            save_state(state)
+                            continue
                         response.raise_for_status()
                         if binding.get("recovery_hold"):
                             try:
@@ -1134,6 +1246,7 @@ async def _synchronize():
                                 continue
                         binding["needs_sync"] = False
                         if binding.pop("recovery_hold", False):
+                            binding.pop("recovery_version", None)
                             binding["local_enabled"] = True
                         else:
                             consents.pop(binding["device_id"], None)
@@ -1355,7 +1468,8 @@ async def status():
                     "controls": faults, "pending_control_results": len(journal["outbox"])}
         journal = load_control()
         controls = [{"market_active": bool(command_id in runtime.get("market_dispatch_ids", []) and command_id in runtime.get("active_dispatch_ids", []) and cloud_control_current() and c["state"] == "ACTIVE" and not c.get("local_error") and parse_time(c["expires_at"]) > utcnow()), "device_id": c.get("device_id"), "local_id": c.get("local_id"), "status": c["state"], "expires_at": c.get("expires_at"), "error": c.get("local_error"), "restore_attempts": c.get("restore_attempts", 0), "restore_next_attempt_at": c.get("restore_next_attempt_at")} for command_id, c in journal["commands"].items() if c["state"] not in ("RESTORED", "REJECTED")]
-        return {**runtime, "execution_notifications": runtime.get("execution_notifications", []) if state.get("token") else [], "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}
+        return {**runtime, "requires_new_confirmation": requires_new_confirmation(state),
+                "execution_notifications": runtime.get("execution_notifications", []) if state.get("token") else [], "version": VERSION, "paired": bool(state.get("token")), "cloud_url": state.get("cloud_url"), "bindings": state["bindings"], "physical_control_enabled": cloud_control_current(), "controls": controls, "pending_control_results": len(journal["outbox"])}
 
 
 class RecoveryRequest(BaseModel):
@@ -1433,6 +1547,8 @@ async def pair(body: PairRequest):
             # Also protect retained bindings when an older server ignores the guard.
             raise HTTPException(409, "Koden tilhører et annet anlegg. Bruk det opprinnelige anlegget for å beholde enhetsoppsettet.")
         state.update(cloud_url=base, token=paired["token"], installation_id=paired["installation_id"])
+        state.pop("discarded_recovery_ids", None)
+        offer_cloud_devices(state, paired.get("recovery_devices"))
         runtime.update(execution_notifications=[], execution_notifications_checked_at=None, execution_notifications_available=True)
         save_state(state)
         return {"paired": True}
@@ -1451,6 +1567,8 @@ async def disconnect():
             if binding.get("pending_consent", {}).get("enabled"):
                 binding.pop("pending_consent", None)
             binding.pop("portal_consent", None)
+            if binding.get("recovery_hold"):
+                binding["needs_sync"] = False
             binding.update(control_consent=False, physical_control_enabled=False)
         save_state(state)
         runtime.update(connection="UNKNOWN", last_sync=None, error=None)
@@ -1482,6 +1600,8 @@ async def entities():
 
 class BindingRequest(BaseModel):
     confirm_recovery: bool = Field(default=False, strict=True, exclude=True)
+    recovery_version: int | None = Field(default=None, strict=True, ge=0, exclude=True)
+    confirmed_new: bool = Field(default=False, strict=True, exclude=True)
     control_consent: bool = False
     kind: Literal["HEAT_PUMP", "EV_CHARGER", "OVEN", "WATER_HEATER", "UNDERFLOOR_HEATING", "BATTERY", "HVAC", "SAUNA", "GENERIC_LOAD"] | None = None
     # Accept legacy clients, but never let their mode override automatic sampling.
@@ -1493,8 +1613,9 @@ class BindingRequest(BaseModel):
     max_duration_seconds: int = Field(strict=True, ge=HOUR, le=MAX_DURATION_SECONDS, multiple_of=HOUR)
 
 
-@app.post("/bindings")
-async def bind(body: BindingRequest):
+async def binding_selection(body):
+    if body.name.strip() in (body.entity_id, body.power_entity):
+        raise HTTPException(422, "Velg et visningsnavn som ikke er ID-en til enheten eller effektsensoren.")
     try:
         items = {e["entity_id"]: e for e in await ha_states()}
     except (httpx.HTTPError, ValueError):
@@ -1502,14 +1623,28 @@ async def bind(body: BindingRequest):
     domain = body.entity_id.split(".")[0]
     if body.entity_id not in items or domain not in ("switch", "climate", "number") or items.get(body.power_entity, {}).get("attributes", {}).get("unit_of_measurement") not in ("W", "kW"):
         raise HTTPException(422, "Velg en støttet enhet og en effektsensor i W eller kW")
+    return items, domain
+
+
+@app.post("/bindings")
+async def bind(body: BindingRequest):
+    if body.confirm_recovery or body.recovery_version is not None:
+        raise HTTPException(409, "Åpne den eksisterende enheten for å kontrollere koblingen.")
+    items, domain = await binding_selection(body)
     capabilities = {"switch": ["TURN_ON", "TURN_OFF"], "climate": ["SET_TEMPERATURE"], "number": []}[domain]
     async with state_lock:
         state = load_state()
         if not state.get("token"):
             raise HTTPException(409, "Koble til SMARTi først")
+        if requires_new_confirmation(state) and not body.confirmed_new:
+            raise HTTPException(409, "Kontroller enhetene som finnes fra før, eller bekreft at dette er en annen enhet.")
         if any(b["entity_id"] == body.entity_id or b["power_entity"] == body.power_entity for b in state["bindings"]):
             raise HTTPException(409, "Enheten eller effektsensoren er allerede valgt")
-        state["bindings"].append({**body.model_dump(), **sensor_observation(items[body.power_entity]), "local_id": str(uuid4()), "device_id": None, "kind": body.kind or "GENERIC_LOAD", "capabilities": capabilities + ["READ_POWER"], "local_enabled": True, "physical_control_enabled": body.control_consent and domain in ("switch", "climate"), "portal_managed": True})
+        state["bindings"].append({**body.model_dump(), **sensor_observation(items[body.power_entity]),
+                                  "confirmed_new": body.confirmed_new, "local_id": str(uuid4()), "device_id": None,
+                                  "kind": body.kind or "GENERIC_LOAD", "capabilities": capabilities + ["READ_POWER"],
+                                  "local_enabled": True, "physical_control_enabled": body.control_consent and domain in ("switch", "climate"),
+                                  "portal_managed": True})
         save_state(state)
     await sync_now()
     return {"ok": True}
@@ -1570,10 +1705,16 @@ async def remove_binding(local_id: str, discard_recovery: bool = False):
             raise HTTPException(404)
         if any(c.get("local_id") == local_id and c["state"] not in ("RESTORED", "REJECTED") for c in load_control()["commands"].values()):
             raise HTTPException(409, "Styringen må gjenopprettes før enheten kan fjernes. Kontroller enheten i Home Assistant.")
+        if binding.get("registration_conflict") and not binding.get("device_id"):
+            state["bindings"].remove(binding)
+            save_state(state)
+            return {"ok": True, "local_only": True}
         if binding.get("recovery_hold") or discard_recovery:
             if not binding.get("recovery_hold") or not discard_recovery or binding.get("needs_sync"):
                 raise HTTPException(409, "Kontroller statusen på koblingen på nytt.")
             # A salvaged identifier is not evidence of which server record to disconnect.
+            if valid_uuid(binding.get("device_id")):
+                state.setdefault("discarded_recovery_ids", []).append(binding["device_id"])
             state["bindings"].remove(binding)
             save_state(state)
             return {"ok": True, "local_only": True}
@@ -1584,13 +1725,7 @@ async def remove_binding(local_id: str, discard_recovery: bool = False):
 
 @app.post("/bindings/{local_id}/edit")
 async def edit_binding(local_id: str, body: BindingRequest):
-    try:
-        items = {e["entity_id"]: e for e in await ha_states()}
-    except (httpx.HTTPError, ValueError):
-        raise HTTPException(503, "Home Assistant er ikke tilgjengelig")
-    domain = body.entity_id.split(".")[0]
-    if body.entity_id not in items or domain not in ("switch", "climate", "number") or items.get(body.power_entity, {}).get("attributes", {}).get("unit_of_measurement") not in ("W", "kW"):
-        raise HTTPException(422, "Velg en støttet enhet og en effektsensor i W eller kW")
+    items, domain = await binding_selection(body)
     blocked_local_ids.add(local_id)
     await restore_pending(force=True, local_id=local_id)
     async with state_lock:
@@ -1600,6 +1735,12 @@ async def edit_binding(local_id: str, body: BindingRequest):
             raise HTTPException(404)
         if binding.get("recovery_hold") and not state.get("token"):
             raise HTTPException(409, "Koble til samme anlegg før du kontrollerer enheten.")
+        if binding.get("recovery_hold") and valid_uuid(local_id) and "recovery_version" not in binding:
+            raise HTTPException(409, "Venter på bekreftelse fra SMARTi Flex. Prøv igjen når enheten er tilgjengelig.")
+        if binding.get("registration_conflict") or binding.get("recovery_unavailable"):
+            raise HTTPException(409, "Koblingen kan ikke brukes. Oppdater listen og kontroller enheten i SMARTi Flex.")
+        if body.recovery_version != binding.get("recovery_version"):
+            raise HTTPException(409, "Tillatelsen er endret. Åpne enheten og kontroller koblingen på nytt.")
         if bool(binding.get("recovery_hold")) != body.confirm_recovery:
             raise HTTPException(409, "Kontroller koblingen og bekreft deling av målinger.")
         if any(b["local_id"] != local_id and (b["entity_id"] == body.entity_id or b["power_entity"] == body.power_entity) for b in state["bindings"]):
@@ -1608,6 +1749,7 @@ async def edit_binding(local_id: str, body: BindingRequest):
             raise HTTPException(409, "Tidligere styring må tilbakeføres før du endrer entitet. Kontroller enheten i Home Assistant.")
         observation = sensor_observation(items[body.power_entity], binding if binding.get('power_entity') == body.power_entity else None)
         binding.update(body.model_dump(exclude_none=True))
+        binding.pop("recovery_conflict", None)
         binding.update(observation)
         binding["physical_control_enabled"] = not binding.get("recovery_hold") and body.control_consent and domain in ("switch", "climate")
         binding["edit_permission_repaired"] = True
